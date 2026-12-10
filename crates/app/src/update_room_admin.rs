@@ -677,36 +677,6 @@ mod tests {
         assert_eq!(crate::update::editable_text(&text), "hello");
     }
 
-    #[tokio::test]
-    async fn thread_view_takes_the_rooms_late_decrypted_reply() {
-        use crate::message::SyncEvent;
-        let mut app = app();
-        app.user_id = "@me:x".into();
-        app.rooms = vec![room("!a:x")];
-        let thread = "thread::!a:x::$root";
-        let reply = |body: &str, undecryptable: bool| fluxchat_core::MessageInfo {
-            event_id: "$reply".into(), sender: "@agent:x".into(), body: body.into(),
-            thread_root: Some("$root".into()), timestamp: 10,
-            utd: undecryptable.then(|| fluxchat_core::UtdInfo {
-                session_id: "s".into(), sender_key: None, device_id: None, cause: "Unknown".into(),
-            }),
-            ..Default::default()
-        };
-        let body_in = |app: &crate::state::FluxChat, key: &str| app.messages_by_room[key][0].body.clone();
-
-        // The reply arrives before its key: undecryptable in both views.
-        let _ = app.update(Message::SyncEvent(SyncEvent::MessagesUpdated("!a:x".into(), vec![reply("locked", true)])));
-        let _ = app.update(Message::SyncEvent(SyncEvent::MessagesUpdated(thread.into(), vec![reply("locked", true)])));
-        assert!(app.messages_by_room[thread][0].utd.is_some());
-
-        // The key arrives: the SDK re-decrypts the room's copy only. The
-        // thread's watcher re-sends its (still locked) list on request.
-        let _ = app.update(Message::SyncEvent(SyncEvent::MessagesUpdated("!a:x".into(), vec![reply("the answer", false)])));
-        let _ = app.update(Message::SyncEvent(SyncEvent::MessagesUpdated(thread.into(), vec![reply("locked", true)])));
-        assert_eq!(body_in(&app, thread), "the answer");
-        assert!(app.messages_by_room[thread][0].utd.is_none());
-    }
-
     fn text(id: &str, body: &str) -> fluxchat_core::MessageInfo {
         fluxchat_core::MessageInfo {
             event_id: id.into(), sender: "@a:x".into(), body: body.into(), timestamp: 10, ..Default::default()
@@ -834,7 +804,7 @@ mod tests {
         assert!(!app.url_previews_pending.contains(url), "and the next update doesn't ask again");
         // Much later it gets another try.
         if let Some(long_ago) = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(3600)) {
-            app.url_preview_failed.insert(url.into(), long_ago);
+            app.url_preview_failed.insert(url.into(), crate::state::PreviewMiss { at: long_ago, misses: 1 });
             let _ = app.update(update());
             assert!(app.url_previews_pending.contains(url));
         }

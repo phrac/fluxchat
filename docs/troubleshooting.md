@@ -17,7 +17,7 @@ Presence comes from their homeserver. If their server doesn't share presence, or
 The explanation under the message says why: unknown device, changed keys, key never shared, sent before you joined, or no key backup.
 - Verify this session, and recover from your key backup (Settings → Security).
 - Messages encrypted to keys you never received can't be recovered.
-- **An agent's messages stop decrypting until its gateway is restarted**: the agent's client rotated its room key and this session wasn't given the new one, so it says "The key for this message was never shared with this session". fluxchat can only ask its own devices for keys, not the agent's, so the fix is on the sender's side: restarting the gateway makes it share a new key. If it keeps happening, the gateway's log around the time of the first locked message says which devices it shared the key with — and fluxchat's own [log file](#logs) says why a key message that *was* sent couldn't be opened: look for `Failed to decrypt a non-pre-key message with all available sessions` (it lists the error for each secure channel it tried) and `Marking session to be unwedged`.
+- **An agent's messages stop decrypting until its gateway is restarted**: the agent's client rotated its room key and this session wasn't given the new one, so it says "The key for this message was never shared with this session". fluxchat can only ask its own devices for keys, not the agent's, so the fix is on the sender's side: restarting the gateway makes it share a new key. If it keeps happening, the gateway's log around the time of the first locked message says which devices it shared the key with — and fluxchat's own [log file](#logs) says why a key message that *was* sent couldn't be opened: look for `Failed to decrypt a non-pre-key message with all available sessions` (it lists the error for each secure channel it tried) and `Marking session to be unwedged`. One known cause, with Hermes Agent: a second Hermes process (a scheduled job or a command-line send) that sends to Matrix on its own, with the gateway's device and key store, instead of through the running gateway. The gateway doesn't see that its secure channel moved on, and the next room key it shares can't be opened by anyone. The log then shows `MissingMessageKey` among the errors. Make such sends go through the running gateway.
 
 ## "key backup not connected"
 
@@ -53,7 +53,7 @@ Your homeserver needs a LiveKit (MatrixRTC) server configured in its `.well-know
 
 ## Logs
 
-fluxchat keeps its warnings and errors in a log file, `logs/fluxchat.log` in the [data folder](#where-things-are-stored). **`/logs`** shows the path and opens the folder. When the file reaches 2 MB it becomes `fluxchat.log.1` and a new one starts, so there are never more than two. It names user, room and device IDs but not what messages say, only you can read it, and signing out empties it.
+fluxchat keeps its warnings and errors in a log file, `logs/fluxchat.log` in the [data folder](#where-things-are-stored). **`/logs`** shows the path and opens the folder (so does **Settings → Help & About**). When the file reaches 2 MB it becomes `fluxchat.log.1` and a new one starts, so there are never more than two. It names user, room and device IDs but not what messages say, only you can read it, and signing out empties it.
 
 Run from a terminal, fluxchat prints the same lines there. `RUST_LOG` changes the detail level (in the file too), for example:
 

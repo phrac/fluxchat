@@ -477,6 +477,8 @@ pub enum Message {
     UrlPreviewFetched(String, Option<fluxchat_core::UrlPreview>), // url, preview
     /// The server has no preview for a URL (or couldn't be asked).
     UrlPreviewFailed(String),
+    /// The server couldn't be asked for this URL's preview (offline, timed out).
+    UrlPreviewUnreachable(String),
     UrlPreviewImageResolved(String, Vec<u8>), // image_url, bytes
 
     // --- Message hover ---
@@ -527,7 +529,21 @@ pub enum Message {
     VideoTogglePause,
     VideoSeek(f64),               // position in seconds
     VideoSeekRelease,
-    VideoNewFrame,
+    /// Ctrl+Tab (1) / Ctrl+Shift+Tab (-1): step through recently used rooms.
+    RecentRoom(i32),
+    /// Ctrl was let go: the room Ctrl+Tab stopped on is now the most recent.
+    RecentRoomCommit,
+    /// Close what's in front: the focused pane, else the window, else the
+    /// open side panel.
+    CloseView,
+    /// Settings → Help & About.
+    OpenDataDir,
+    ClearMediaCache,
+    MediaCacheCleared(u64),
+    /// The lag meter's request got no answer.
+    LagPingFailed,
+    /// While a video is open: read its position for the seek bar.
+    VideoTick,
     VideoEndOfStream,
     VideoClose,
     VideoThumbResolved(String, Vec<u8>, u32, u32), // thumb_key, png_data, width, height

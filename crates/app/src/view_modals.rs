@@ -119,7 +119,7 @@ impl FluxChat {
     }
 
     fn view_settings_modal(&self, tab: &str) -> Element<Message> {
-        const TABS: [(&str, &str, &[u8]); 7] = [
+        const TABS: [(&str, &str, &[u8]); 9] = [
             ("account", "Account", crate::icons::SVG_PERSON),
             ("preferences", "Preferences", crate::icons::SVG_SLIDERS),
             ("appearance", "Appearance", crate::icons::SVG_PALETTE),
@@ -127,6 +127,8 @@ impl FluxChat {
             ("voice", "Voice & Video", crate::icons::SVG_HEADPHONES),
             ("sessions", "Sessions", crate::icons::SVG_MONITOR),
             ("security", "Security", crate::icons::SVG_SHIELD),
+            ("shortcuts", "Shortcuts", crate::icons::SVG_KEYBOARD),
+            ("about", "Help & About", crate::icons::SVG_INFO),
         ];
 
         // --- Sidebar navigation ---
@@ -178,6 +180,8 @@ impl FluxChat {
             "notifications" => ("Notifications", "Desktop alerts for new messages"),
             "sessions" => ("Sessions", "Devices signed in to your account"),
             "security" => ("Security", "Encryption keys and backup"),
+            "shortcuts" => ("Shortcuts", "Everything the keyboard does"),
+            "about" => ("Help & About", "Version, manual, logs and storage"),
             _ => ("Settings", ""),
         };
 
@@ -189,6 +193,8 @@ impl FluxChat {
             "security" => self.view_settings_security(),
             "appearance" => self.view_settings_appearance(),
             "notifications" => self.view_settings_notifications(),
+            "shortcuts" => self.view_settings_shortcuts(),
+            "about" => self.view_settings_about(),
             _ => ui::empty_state(crate::icons::SVG_SETTINGS, "Unknown tab", None),
         };
 

@@ -44,6 +44,80 @@ pub fn quick_switcher_id() -> iced::widget::Id {
 
 /// Size of every icon in the spaces bar.
 const SPACE_ICON_SIZE: f32 = 40.0;
+/// Joins and leaves in a row, from this many on, are drawn as one line.
+pub(crate) const JOINPART_RUN_MIN: usize = 3;
+/// Names a collapsed run of joins / leaves spells out per group, then "and N more".
+const JOINPART_NAMES: usize = 4;
+
+/// How many joins / leaves stand in a row around `rows[i]` (itself one).
+fn joinpart_run_len(rows: &[&fluxchat_core::MessageInfo], i: usize) -> usize {
+    let is = |m: &&&fluxchat_core::MessageInfo| m.row_kind == fluxchat_core::RowKind::JoinLeave;
+    let before = rows[..i].iter().rev().take_while(is).count();
+    let after = rows[i + 1..].iter().take_while(is).count();
+    before + 1 + after
+}
+
+/// One line for a run of joins and leaves: "alice, bob and carol joined ·
+/// dave left". Someone who came and went within the run is told once
+/// ("joined and left"); a group past `JOINPART_NAMES` names ends "and N more".
+pub(crate) fn joinpart_summary(run: &[&fluxchat_core::MessageInfo]) -> String {
+    // Each name's first and last move in the run, in order of appearance.
+    let mut people: Vec<(&str, bool, bool)> = Vec::new();
+    for m in run {
+        let (name, joined) = if let Some(name) = m.body.strip_suffix(" has joined") {
+            (name, true)
+        } else if let Some(name) = m.body.strip_suffix(" has left") {
+            (name, false)
+        } else {
+            continue;
+        };
+        match people.iter_mut().find(|(n, ..)| *n == name) {
+            Some(person) => person.2 = joined,
+            None => people.push((name, joined, joined)),
+        }
+    }
+    let group = |first: bool, last: bool, verb: &str| -> Option<String> {
+        let names: Vec<&str> = people.iter().filter(|(_, f, l)| *f == first && *l == last).map(|(n, ..)| *n).collect();
+        if names.is_empty() {
+            return None;
+        }
+        let listed = if names.len() > JOINPART_NAMES {
+            format!("{} and {} more", names[..JOINPART_NAMES].join(", "), names.len() - JOINPART_NAMES)
+        } else if let [rest @ .., last] = names.as_slice() {
+            if rest.is_empty() { last.to_string() } else { format!("{} and {last}", rest.join(", ")) }
+        } else {
+            String::new()
+        };
+        Some(format!("{listed} {verb}"))
+    };
+    [
+        group(true, true, "joined"),
+        group(false, false, "left"),
+        group(true, false, "joined and left"),
+        group(false, true, "left and rejoined"),
+    ]
+    .into_iter().flatten().collect::<Vec<_>>().join(" \u{00b7} ")
+}
+/// A Ctrl+Tab walk through recent rooms is in progress: letting Ctrl go ends
+/// it (read by the global key listener, like `PREFIX_ARMED`).
+static RECENT_CYCLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn set_recent_cycling(on: bool) {
+    RECENT_CYCLING.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether these modifiers, with W, close the view in front
+/// (`view_help::close_view_keys`).
+fn close_view_modifiers(m: iced::keyboard::Modifiers) -> bool {
+    if cfg!(target_os = "macos") {
+        m.logo() && !m.control() && !m.alt() && !m.shift()
+    } else {
+        m.control() && m.shift() && !m.alt()
+    }
+}
+
+/// How often a playing video's position is read for its seek bar.
+const VIDEO_TICK: std::time::Duration = std::time::Duration::from_millis(250);
 /// Width of thread hover previews.
 const THREAD_PREVIEW_WIDTH: f32 = 360.0;
 /// Width of right-click menus.
@@ -1726,21 +1800,8 @@ impl FluxChat {
     /// The rows the message list would show for a view, in order — hidden
     /// senders and (outside thread views) thread replies removed.
     pub(crate) fn visible_rows<'m>(&self, room_id: &str, msgs: &'m [fluxchat_core::MessageInfo]) -> Vec<&'m fluxchat_core::MessageInfo> {
-        use fluxchat_core::RowKind;
         let is_thread_view = room_id.starts_with("thread::");
-        let p = &self.prefs;
-        let rows = msgs.iter()
-            .filter(|m| m.event_id != fluxchat_core::timeline::READ_MARKER_ID)
-            .filter(|m| !self.ignored_users.contains(&m.sender))
-            .filter(|m| is_thread_view || m.thread_root.is_none())
-            .filter(|m| match m.row_kind {
-                RowKind::JoinLeave => self.show_joinpart,
-                RowKind::Profile => p.show_profile_changes,
-                RowKind::RoomState => p.show_room_changes,
-                RowKind::Redacted => p.show_redactions,
-                RowKind::Message | RowKind::Membership => true,
-            })
-            .collect::<Vec<_>>();
+        let rows = msgs.iter().filter(|m| self.row_shown(is_thread_view, m)).collect::<Vec<_>>();
         // A day whose events are all hidden (thread replies, edits) would
         // leave its divider over nothing.
         let mut out = Vec::with_capacity(rows.len());
@@ -1748,9 +1809,53 @@ impl FluxChat {
             if m.is_date_divider() && rows.get(i + 1).is_none_or(|n| n.is_date_divider()) {
                 continue;
             }
+            // A run of joins and leaves is one row: its last, which
+            // `view_message` draws as the whole run (`joinpart_run`).
+            if m.row_kind == fluxchat_core::RowKind::JoinLeave
+                && rows.get(i + 1).is_some_and(|n| n.row_kind == fluxchat_core::RowKind::JoinLeave)
+                && joinpart_run_len(&rows, i) >= JOINPART_RUN_MIN
+            {
+                continue;
+            }
             out.push(*m);
         }
         out
+    }
+
+    /// Whether the view shows this row at all (preferences, ignored users,
+    /// thread replies outside their thread).
+    fn row_shown(&self, is_thread_view: bool, m: &fluxchat_core::MessageInfo) -> bool {
+        use fluxchat_core::RowKind;
+        let p = &self.prefs;
+        m.event_id != fluxchat_core::timeline::READ_MARKER_ID
+            && !self.ignored_users.contains(&m.sender)
+            && (is_thread_view || m.thread_root.is_none())
+            && match m.row_kind {
+                RowKind::JoinLeave => self.show_joinpart,
+                RowKind::Profile => p.show_profile_changes,
+                RowKind::RoomState => p.show_room_changes,
+                RowKind::Redacted => p.show_redactions,
+                RowKind::Message | RowKind::Membership => true,
+            }
+    }
+
+    /// The run of joins / leaves that ends at `msg`, oldest first, when it is
+    /// long enough to be drawn as one row (`visible_rows` kept only `msg` of
+    /// it). None: `msg` is drawn as itself.
+    pub(crate) fn joinpart_run<'m>(&'m self, view_key: &str, msg: &fluxchat_core::MessageInfo) -> Option<Vec<&'m fluxchat_core::MessageInfo>> {
+        use fluxchat_core::RowKind;
+        if msg.row_kind != RowKind::JoinLeave {
+            return None;
+        }
+        let msgs = self.messages_by_room.get(view_key)?;
+        let at = msgs.iter().rposition(|m| m.event_id == msg.event_id)?;
+        let is_thread_view = view_key.starts_with("thread::");
+        let mut run: Vec<_> = msgs[..=at].iter().rev()
+            .filter(|m| self.row_shown(is_thread_view, m))
+            .take_while(|m| m.row_kind == RowKind::JoinLeave)
+            .collect();
+        run.reverse();
+        (run.len() >= JOINPART_RUN_MIN).then_some(run)
     }
 
     /// Measured height of a row, or the estimate if it hasn't been laid out yet.
@@ -3401,6 +3506,13 @@ impl FluxChat {
             Subscription::none()
         };
 
+        // The open video's seek bar (the player redraws its own frames).
+        let video_tick = if self.video_player.as_ref().is_some_and(|video| !video.paused()) {
+            iced::time::every(VIDEO_TICK).map(|_| Message::VideoTick)
+        } else {
+            Subscription::none()
+        };
+
         let keys = iced::keyboard::listen().map(|event| {
             if let iced::keyboard::Event::KeyPressed {
                 key, modifiers, ..
@@ -3474,6 +3586,17 @@ impl FluxChat {
                 if ctrl_b && !*repeat {
                     crate::panes::set_prefix_armed(true);
                     return Some(Message::TmuxPrefix);
+                }
+                // Ctrl+Tab: back through recently used rooms (Shift: forward).
+                if *key == iced::keyboard::Key::Named(iced::keyboard::key::Named::Tab)
+                    && modifiers.control() && !modifiers.alt()
+                {
+                    return (!*repeat).then_some(Message::RecentRoom(if modifiers.shift() { -1 } else { 1 }));
+                }
+                if close_view_modifiers(*modifiers)
+                    && matches!(key, iced::keyboard::Key::Character(c) if c.as_str().eq_ignore_ascii_case("w"))
+                {
+                    return (!*repeat).then_some(Message::CloseView);
                 }
                 // Ctrl/Cmd+K: quick switcher
                 if modifiers.command() || modifiers.control() {
@@ -3554,7 +3677,9 @@ impl FluxChat {
                 }
                 iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(m)) => {
                     MODIFIERS.store(m.bits(), std::sync::atomic::Ordering::Relaxed);
-                    None
+                    // Ctrl let go: the Ctrl+Tab walk stops where it is.
+                    (!m.control() && RECENT_CYCLING.swap(false, std::sync::atomic::Ordering::Relaxed))
+                        .then_some(Message::RecentRoomCommit)
                 }
                 iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
                     // Record without emitting a Message: every Message triggers
@@ -3599,7 +3724,7 @@ impl FluxChat {
 
         let close = iced::window::close_requests().map(|_| Message::CloseRequested);
 
-        Subscription::batch([tick, keys, file_drop, timeline_sub, call_sub, audio_tick, sidebar_drag, mic_tick, close])
+        Subscription::batch([tick, keys, file_drop, timeline_sub, call_sub, audio_tick, video_tick, sidebar_drag, mic_tick, close])
     }
 
     /// Application theme — dark.
@@ -4185,5 +4310,116 @@ mod view_tests {
             "the click landed on the thread's row: {clicked:?}",
         );
         assert!(!dragging, "the copy of the row in the other list took the click for a drag");
+    }
+}
+
+#[cfg(test)]
+mod joinpart_tests {
+    use super::joinpart_summary;
+    use fluxchat_core::{MessageInfo, RowKind};
+
+    fn moved(id: &str, body: &str) -> MessageInfo {
+        MessageInfo { event_id: format!("~state-{id}"), body: body.into(), row_kind: RowKind::JoinLeave, ..Default::default() }
+    }
+
+    fn said(id: &str) -> MessageInfo {
+        MessageInfo { event_id: id.into(), sender: "@a:x".into(), body: "hello".into(), ..Default::default() }
+    }
+
+    fn summary(bodies: &[&str]) -> String {
+        let run: Vec<MessageInfo> = bodies.iter().enumerate().map(|(i, b)| moved(&i.to_string(), b)).collect();
+        joinpart_summary(&run.iter().collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn a_run_of_joins_and_leaves_reads_as_one_line() {
+        assert_eq!(summary(&["alice has joined", "bob has joined", "carol has joined"]), "alice, bob and carol joined");
+        assert_eq!(
+            summary(&["alice has joined", "dave has left", "bob has joined"]),
+            "alice and bob joined \u{00b7} dave left",
+        );
+        // Someone who came and went is told once.
+        assert_eq!(
+            summary(&["eve has joined", "eve has left", "alice has joined"]),
+            "alice joined \u{00b7} eve joined and left",
+        );
+        assert_eq!(summary(&["eve has left", "eve has joined", "eve has left", "eve has joined"]), "eve left and rejoined");
+        // A long list is cut, with what's left counted.
+        assert_eq!(
+            summary(&["a has joined", "b has joined", "c has joined", "d has joined", "e has joined", "f has joined"]),
+            "a, b, c, d and 2 more joined",
+        );
+        // A display name that ends like the verb is still a name.
+        assert_eq!(summary(&["x has left has joined", "y has left", "z has left"]), "x has left joined \u{00b7} y and z left");
+    }
+
+    #[tokio::test]
+    async fn runs_of_joins_and_leaves_collapse_to_their_last_row() {
+        let mut app = crate::panes::flow_tests::app();
+        app.show_joinpart = true;
+        let msgs = vec![
+            said("$1"),
+            moved("a", "alice has joined"),
+            moved("b", "bob has joined"),
+            // Hidden where it stands (a thread reply): doesn't break the run.
+            MessageInfo { thread_root: Some("$1".into()), ..said("$reply") },
+            moved("c", "carol has left"),
+            said("$2"),
+            // Two in a row stay as they are.
+            moved("d", "dave has joined"),
+            moved("e", "erin has joined"),
+            said("$3"),
+        ];
+        app.messages_by_room.insert("!r:x".into(), msgs.clone());
+        let shown: Vec<&str> = app.visible_rows("!r:x", &msgs).iter().map(|m| m.event_id.as_str()).collect();
+        assert_eq!(shown, ["$1", "~state-c", "$2", "~state-d", "~state-e", "$3"]);
+
+        // The surviving row is drawn as the whole run; the others as themselves.
+        let run = app.joinpart_run("!r:x", &msgs[4]).expect("the run's last row stands for it");
+        assert_eq!(joinpart_summary(&run), "alice and bob joined \u{00b7} carol left");
+        assert!(app.joinpart_run("!r:x", &msgs[7]).is_none(), "a run of two is not collapsed");
+        assert!(app.joinpart_run("!r:x", &msgs[5]).is_none(), "a message is not a run");
+
+        // Joins and leaves turned off: nothing of the run is left.
+        app.show_joinpart = false;
+        let shown: Vec<&str> = app.visible_rows("!r:x", &msgs).iter().map(|m| m.event_id.as_str()).collect();
+        assert_eq!(shown, ["$1", "$2", "$3"]);
+    }
+}
+
+/// Not a test of behaviour: `cargo test --release -p fluxchat perf_probe -- --ignored --nocapture`
+/// prints what a render pays for a big room's row list.
+#[cfg(test)]
+mod perf_probe {
+    #[tokio::test]
+    #[ignore]
+    async fn visible_rows_cost() {
+        let mut app = crate::panes::flow_tests::app();
+        app.show_joinpart = true;
+        for n in [500usize, 5_000, 20_000] {
+            let msgs: Vec<fluxchat_core::MessageInfo> = (0..n).map(|i| fluxchat_core::MessageInfo {
+                event_id: if i % 9 == 0 { format!("~state-{i}") } else { format!("$event{i}:example.org") },
+                sender: format!("@user{}:example.org", i % 40),
+                body: "a message of ordinary length, give or take".into(),
+                row_kind: if i % 9 == 0 { fluxchat_core::RowKind::JoinLeave } else { fluxchat_core::RowKind::Message },
+                thread_root: (i % 5 == 0).then(|| "$root".to_string()),
+                ..Default::default()
+            }).collect();
+            app.messages_by_room.insert("!big:x".into(), msgs.clone());
+            let rounds = 200;
+            let start = std::time::Instant::now();
+            let mut rows = 0;
+            for _ in 0..rounds {
+                rows = std::hint::black_box(app.visible_rows("!big:x", &msgs)).len();
+            }
+            let filter = start.elapsed() / rounds;
+            let shown = app.visible_rows("!big:x", &msgs);
+            let start = std::time::Instant::now();
+            for _ in 0..rounds {
+                std::hint::black_box(app.virtual_window(&shown));
+            }
+            let window = start.elapsed() / rounds;
+            println!("{n} messages ({rows} rows): visible_rows {filter:?}, virtual_window {window:?} per render");
+        }
     }
 }

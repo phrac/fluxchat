@@ -260,6 +260,24 @@ impl AppDb {
         let _ = conn.execute("DELETE FROM media_cache WHERE key = ?1", params![Self::media_row_key(cipher, key)]);
     }
 
+    /// Delete every cached media entry and give the space back to the disk;
+    /// the cipher and private data stay (this is not a logout). Returns the
+    /// bytes the entries held.
+    pub fn clear_media_cache(&self) -> u64 {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes: i64 = conn
+            .query_row("SELECT COALESCE(SUM(octet_length(data)), 0) FROM media_cache", [], |r| r.get(0))
+            .unwrap_or(0);
+        if let Err(e) = conn.execute("DELETE FROM media_cache", []) {
+            tracing::warn!("Couldn't clear the media cache: {e}");
+            return 0;
+        }
+        if let Err(e) = conn.execute_batch("VACUUM") {
+            tracing::warn!("VACUUM failed: {e}");
+        }
+        u64::try_from(bytes).unwrap_or(0)
+    }
+
     /// Keep the media cache bounded: drop everything but the `keep` most
     /// recently written entries, then reclaim the file space.
     /// Keep the newest `keep` media entries and at most `max_bytes` of
@@ -310,6 +328,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         (AppDb::open(&dir.join("t.db")).unwrap(), dir)
+    }
+
+    #[test]
+    fn clearing_the_media_cache_empties_it_and_keeps_private_data() {
+        let (db, dir) = temp_db("clear");
+        db.unlock_media_cache(&[1; 32]).unwrap();
+        let kb = vec![b'x'; 64 * 1024];
+        for i in 0..5 {
+            db.cache_media(&format!("mxc://x/{i}"), &kb);
+        }
+        assert!(db.set_private("prompt_history", b"what I asked"));
+        db.set_setting("theme", "Nord").unwrap();
+
+        let freed = db.clear_media_cache();
+        assert!(freed >= 5 * 64 * 1024, "{freed}");
+        assert!(db.get_cached_media("mxc://x/0").is_none());
+        // Not a logout: what you wrote and your settings stay, and it caches again.
+        assert_eq!(db.get_private("prompt_history").as_deref(), Some(b"what I asked".as_slice()));
+        assert_eq!(db.get_setting("theme").as_deref(), Some("Nord"));
+        db.cache_media("mxc://x/new", &kb);
+        assert_eq!(db.get_cached_media("mxc://x/new").map(|d| d.len()), Some(kb.len()));
+        assert!(db.clear_media_cache() > 0);
+        assert_eq!(db.clear_media_cache(), 0, "nothing left the second time");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

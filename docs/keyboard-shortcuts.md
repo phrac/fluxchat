@@ -1,6 +1,6 @@
 # Keyboard shortcuts
 
-⌘ on macOS, Ctrl elsewhere, unless noted.
+⌘ on macOS, Ctrl elsewhere, unless noted. The same list is in the app: **Settings → Shortcuts**, or `/keys`.
 
 ## Anywhere
 
@@ -18,6 +18,9 @@
 | Ctrl/⌘ + C | Copy selected text |
 | Ctrl/⌘ + V | Paste an image from the clipboard as an attachment |
 | Shift + Insert / Ctrl + Insert / Shift + Delete | Paste / copy / cut in the message box (Linux and Windows) |
+| Ctrl + Tab | Back to the room you were in before. Keep Ctrl held and press Tab again to go further back through recent rooms; let go of Ctrl where you want to stay |
+| Ctrl + Shift + Tab | The other way through recent rooms |
+| ⌘ + W (macOS), Ctrl + Shift + W (elsewhere) | Close the pane in front; with a single pane, the window (when there are several) or the open side panel (mentions, threads, pins) |
 | Alt + 1–9 | Go to the Nth room in the room list |
 | Alt + ↑ / ↓ | Previous / next room |
 | Alt + Shift + ↑ / ↓ | Previous / next unread room |

@@ -164,6 +164,36 @@ impl PaletteAction {
 }
 
 /// Older history being loaded for a view in a side pane.
+/// A URL the server gave no preview for.
+#[derive(Debug, Clone, Copy)]
+pub struct PreviewMiss {
+    /// When it was last asked for.
+    pub at: std::time::Instant,
+    /// How many times the server has said it has none.
+    pub misses: u32,
+}
+
+impl PreviewMiss {
+    /// How long the URL is left alone after its `misses`-th miss. A page
+    /// that has no preview rarely grows one: every ten minutes, for as long
+    /// as its message was on screen, came to a hundred requests a month for
+    /// one dead link. None yet (the server couldn't be asked): a minute.
+    pub fn retry_after(misses: u32) -> std::time::Duration {
+        std::time::Duration::from_secs(match misses {
+            0 => 60,
+            1 => 10 * 60,
+            2 => 60 * 60,
+            3 => 6 * 60 * 60,
+            _ => 24 * 60 * 60,
+        })
+    }
+
+    /// Whether it is still being left alone.
+    pub fn waiting(&self) -> bool {
+        self.at.elapsed() < Self::retry_after(self.misses)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PaneFill {
     /// A page is on its way.
@@ -457,7 +487,20 @@ pub struct FluxChat {
     pub app_focused: bool,
 
     // Status
+    /// Rooms that were the main view, most recently used first
+    /// (`track_recent_room`); Ctrl+Tab walks it.
+    pub recent_rooms: Vec<String>,
+    /// A Ctrl+Tab walk in progress: how far into `recent_rooms` it is. The
+    /// list isn't reordered until Ctrl is let go (`RecentRoomCommit`).
+    pub recent_cycle: Option<usize>,
+    /// Bytes the last "Clear the media cache" freed (Settings → Help & About).
+    pub media_cache_cleared: Option<u64>,
     pub sync_lag_ms: u64,
+    /// Lag pings that failed in a row, and how many slow ticks the next one
+    /// sits out (`lag_ping_due`): one every 30 s into a dead connection was
+    /// a wall of errors in the log and a request the radio woke up for.
+    pub lag_failures: u32,
+    pub lag_sit_out: u32,
     /// A GitHub release newer than this build (release.rs); the status-bar
     /// chip's payload. None = up to date, or the check hasn't run/failed.
     pub update_available: Option<String>,
@@ -489,8 +532,9 @@ pub struct FluxChat {
     pub url_previews: HashMap<String, fluxchat_core::UrlPreview>,
     pub url_preview_images: HashMap<String, iced::widget::image::Handle>, // og:image mxc/url -> handle
     pub url_previews_pending: std::collections::HashSet<String>, // URLs currently being fetched
-    /// URLs the server had no preview for, and when it was asked.
-    pub url_preview_failed: HashMap<String, std::time::Instant>,
+    /// URLs with no preview: when the server was last asked and how often
+    /// it has said no (each miss waits longer, `PreviewMiss::retry_after`).
+    pub url_preview_failed: HashMap<String, PreviewMiss>,
 
     // Login form state
     pub login_homeserver: String,
@@ -901,7 +945,12 @@ impl FluxChat {
             notify_show_preview: true,
             notify_sound: true,
             app_focused: true,
+            recent_rooms: Vec::new(),
+            recent_cycle: None,
+            media_cache_cleared: None,
             sync_lag_ms: 0,
+            lag_failures: 0,
+            lag_sit_out: 0,
             update_available: None,
             sidebar_width: 220.0,
             resizing: None,

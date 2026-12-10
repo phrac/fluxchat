@@ -28,13 +28,23 @@ const DISPLAY_NAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// restored session): no discovery, so no network needed to open the app.
 /// Otherwise `homeserver` is what the user typed and is discovered.
 async fn build_client(homeserver: &str, resolved_url: Option<&str>, key: &[u8; 32]) -> Result<Client, AppError> {
+    build_client_at(homeserver, resolved_url, key, store_dir()).await
+}
+
+/// `build_client` on a store somewhere else (`live_tests` use a temp dir).
+pub(crate) async fn build_client_at(
+    homeserver: &str,
+    resolved_url: Option<&str>,
+    key: &[u8; 32],
+    store: PathBuf,
+) -> Result<Client, AppError> {
     let builder = match resolved_url {
         Some(url) => Client::builder().homeserver_url(url),
         None => Client::builder().server_name_or_homeserver_url(homeserver),
     };
     Ok(builder
         .sqlite_store_with_config_and_cache_path(
-            matrix_sdk::SqliteStoreConfig::new(store_dir()).key(Some(key)),
+            matrix_sdk::SqliteStoreConfig::new(store).key(Some(key)),
             None::<PathBuf>,
         )
         // Without this the event cache never routes live sync events into

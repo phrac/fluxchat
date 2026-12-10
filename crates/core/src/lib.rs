@@ -22,6 +22,8 @@ pub mod store_migration;
 pub mod sync_service;
 #[cfg(test)]
 mod test_http;
+#[cfg(test)]
+mod live_tests;
 pub mod voice;
 pub mod timeline;
 pub mod transcripts;

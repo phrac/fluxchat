@@ -209,7 +209,7 @@ pub async fn send_text(
         Some(event_id) => {
             let event_id = matrix_sdk::ruma::EventId::parse(event_id)
                 .map_err(|_| crate::error::AppError::Other("Invalid event ID".into()))?;
-            timeline.send_reply(content.into(), event_id).await
+            timeline.send_reply(content.into(), event_id).await.map(|_| ())
         }
         None => timeline.send(content.into()).await.map(|_| ()),
     };
@@ -567,38 +567,6 @@ fn utd_cause_text(cause: &str) -> &'static str {
         "WithheldBySender" => "sender withheld the key",
         _ => "missing session key",
     }
-}
-
-/// Replace a thread view's undecryptable rows with the room view's decrypted
-/// copies of the same events. Returns how many rows it replaced.
-///
-/// When a room key arrives after the message it encrypts, SDK 0.18's event
-/// cache re-decrypts the event in the room's cache (so the room Timeline
-/// updates) but never in the thread's in-memory cache — a thread-focused
-/// Timeline keeps showing "can't decrypt" until the app restarts (fixed
-/// upstream in 0.19, `redecryptor.rs` "Resolve in-memory UTDs on the thread
-/// caches"). Agents answer in threads, so that's exactly where it shows. The
-/// room Timeline holds the same replies (they're only hidden from the room
-/// view), already re-decrypted and with edits applied, so its rows stand in.
-pub fn fill_decrypted_from_room(thread: &mut [MessageInfo], room: &[MessageInfo]) -> usize {
-    let mut filled = 0;
-    for row in thread.iter_mut().filter(|m| m.utd.is_some()) {
-        let Some(decrypted) = room.iter().find(|m| m.event_id == row.event_id && m.utd.is_none()) else {
-            continue;
-        };
-        // Receipts are per view (threaded receipts differ from the room's).
-        let receipts = std::mem::take(&mut row.read_receipt_user_ids);
-        *row = decrypted.clone();
-        row.read_receipt_user_ids = receipts;
-        filled += 1;
-    }
-    filled
-}
-
-/// Whether `fill_decrypted_from_room` would replace anything.
-pub fn has_decrypted_in_room(thread: &[MessageInfo], room: &[MessageInfo]) -> bool {
-    thread.iter().filter(|m| m.utd.is_some())
-        .any(|row| room.iter().any(|m| m.event_id == row.event_id && m.utd.is_none()))
 }
 
 /// Collect the displayable messages and derive thread reply counts from the
@@ -1140,39 +1108,5 @@ mod tests {
         assert_eq!(real_room_id(&key), "!room:example.org");
         assert_eq!(real_room_id("!room:example.org"), "!room:example.org");
         assert_eq!(parse_thread_key("!room:example.org"), None);
-    }
-
-    fn row(id: &str, body: &str, undecryptable: bool) -> MessageInfo {
-        MessageInfo {
-            event_id: id.into(),
-            body: body.into(),
-            thread_root: Some("$root".into()),
-            utd: undecryptable.then(|| crate::models::UtdInfo {
-                session_id: "s".into(), sender_key: None, device_id: None, cause: "Unknown".into(),
-            }),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn thread_rows_take_the_rooms_decrypted_copy() {
-        let mut stuck = row("$b", "can't decrypt", true);
-        stuck.read_receipt_user_ids = vec!["@reader:x".into()];
-        let mut thread = vec![row("$a", "first", false), stuck, row("$c", "can't decrypt", true)];
-        let mut room_b = row("$b", "the answer", false);
-        room_b.read_receipt_user_ids = vec!["@other:x".into()];
-        // $c is still undecryptable in the room too; $d isn't in the thread.
-        let room = vec![row("$a", "room copy", false), room_b, row("$c", "can't decrypt", true), row("$d", "x", false)];
-
-        assert!(has_decrypted_in_room(&thread, &room));
-        assert_eq!(fill_decrypted_from_room(&mut thread, &room), 1);
-        assert_eq!(thread[0].body, "first", "decrypted rows are left alone");
-        assert_eq!(thread[1].body, "the answer");
-        assert!(thread[1].utd.is_none());
-        assert_eq!(thread[1].read_receipt_user_ids, vec!["@reader:x".to_string()], "the thread's own receipts stay");
-        assert!(thread[2].utd.is_some(), "nothing to take while the room can't read it either");
-
-        assert!(!has_decrypted_in_room(&thread, &room));
-        assert_eq!(fill_decrypted_from_room(&mut thread, &room), 0);
     }
 }

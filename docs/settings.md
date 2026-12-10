@@ -84,3 +84,17 @@ Every device signed in to your account:
 - **Reset identity**: for when the recovery key is lost (password required). This replaces your backup; old messages not on this device stay unreadable, and other devices must verify again.
 
 See [Encryption](encryption.md).
+
+## Shortcuts
+
+Every keyboard shortcut in one list, spelled for your system (⌘ on a Mac, Ctrl elsewhere). `/keys` opens it; so does **Keyboard shortcuts** in the command palette. The manual's copy is [Keyboard shortcuts](keyboard-shortcuts.md).
+
+## Help & About
+
+- The **version** you're running, and a button to the release page when a newer one is out.
+- **This session**: who you're signed in as, your server and this session's ID.
+- **User manual**, **Keyboard shortcuts** and **Report a problem**.
+- **Open the log folder** and **Open the data folder**: where the [log file](troubleshooting.md#logs) and everything else fluxchat [stores](troubleshooting.md#where-things-are-stored) are.
+- **Clear the media cache**: deletes the images, thumbnails and previews kept on this computer and gives the space back. Nothing is lost: they download again when you next look at them. Your messages, keys and settings aren't touched.
+
+`/about` opens this tab.

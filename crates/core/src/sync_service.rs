@@ -46,7 +46,7 @@ pub async fn subscribe_to_room(
     sync_service: &SyncService,
     room_id: &matrix_sdk::ruma::RoomId,
 ) {
-    sync_service.room_list_service().subscribe_to_rooms(&[room_id]).await;
+    sync_service.room_list_service().set_room_subscriptions(&[room_id]).await;
 }
 
 /// Spawn a background task that watches the RoomListService for changes

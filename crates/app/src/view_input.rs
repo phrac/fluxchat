@@ -545,6 +545,9 @@ impl FluxChat {
                         Key::Named(Named::Enter) if !ctrl_enter && !key_press.modifiers.shift() => {
                             Some(Binding::Custom(Message::SendMessage))
                         }
+                        // Ctrl+Tab walks recent rooms (the global listener):
+                        // not a completion, and nothing to type.
+                        Key::Named(Named::Tab) if key_press.modifiers.control() => None,
                         // Tab = cycle autocomplete
                         Key::Named(Named::Tab) if has_completions => {
                             Some(Binding::Custom(Message::InputChanged("/\t".into())))
