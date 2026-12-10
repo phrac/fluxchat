@@ -585,6 +585,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_user_the_server_has_no_presence_for_is_left_alone_for_a_while() {
+        let now = std::time::Instant::now();
+        let bot = "@presence-test-bot:example.org";
+        assert!(!presence_unknown(bot, now));
+        note_presence_unknown(bot, now);
+        assert!(presence_unknown(bot, now));
+        assert!(presence_unknown(bot, now + PRESENCE_UNKNOWN_FOR - std::time::Duration::from_secs(1)));
+        assert!(!presence_unknown("@presence-test-someone:example.org", now));
+        // Asked again once the wait is over (and the entry is gone).
+        assert!(!presence_unknown(bot, now + PRESENCE_UNKNOWN_FOR));
+        assert!(!PRESENCE_UNKNOWN.lock().unwrap().contains_key(bot));
+    }
+
+    #[test]
     fn code_spans_keep_angle_brackets_intact() {
         let html = simple_markdown(&html_escape("use `Vec<u8>` here"));
         assert_eq!(html, "use <code>Vec&lt;u8&gt;</code> here");
@@ -845,6 +859,28 @@ fn presence_label(state: &matrix_sdk::ruma::presence::PresenceState) -> &'static
     }
 }
 
+/// How long a user the server has no presence for isn't asked about again
+/// by member-list refreshes.
+const PRESENCE_UNKNOWN_FOR: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// Users the server said it has no presence for, and when. The member list
+/// is refreshed every half minute while it's open, and each refresh asked
+/// again about every one of them (a 404 each, for bots and bridged users
+/// that never set any).
+static PRESENCE_UNKNOWN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Whether the server recently said it has no presence for this user.
+fn presence_unknown(user_id: &str, now: std::time::Instant) -> bool {
+    let mut unknown = PRESENCE_UNKNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    unknown.retain(|_, at| now.duration_since(*at) < PRESENCE_UNKNOWN_FOR);
+    unknown.contains_key(user_id)
+}
+
+fn note_presence_unknown(user_id: &str, now: std::time::Instant) {
+    PRESENCE_UNKNOWN.lock().unwrap_or_else(|e| e.into_inner()).insert(user_id.to_string(), now);
+}
+
 /// Ask the user's homeserver for their current presence. Fails if the
 /// server has presence disabled or hides it from us.
 pub async fn fetch_presence(client: &matrix_sdk::Client, user_id: &str) -> Result<crate::models::Presence, AppError> {
@@ -853,7 +889,15 @@ pub async fn fetch_presence(client: &matrix_sdk::Client, user_id: &str) -> Resul
     let resp = tokio::time::timeout(PRESENCE_TIMEOUT, client.send(get_presence::v3::Request::new(uid)))
         .await
         .map_err(|_| AppError::Other("Presence request timed out".into()))?
-        .map_err(|e| AppError::Other(format!("Presence unavailable: {e}")))?;
+        .map_err(|e| {
+            // "Not found" is an answer (this user has no presence), unlike a
+            // request that failed: remembered, so refreshes stop asking.
+            if e.as_client_api_error().is_some_and(|api| api.status_code.as_u16() == 404) {
+                note_presence_unknown(user_id, std::time::Instant::now());
+            }
+            AppError::Other(format!("Presence unavailable: {e}"))
+        })?;
+    PRESENCE_UNKNOWN.lock().unwrap_or_else(|e| e.into_inner()).remove(user_id);
     Ok(crate::models::Presence {
         state: presence_label(&resp.presence).to_string(),
         status_msg: resp.status_msg.filter(|s| !s.is_empty()),
@@ -978,12 +1022,15 @@ pub async fn recent_threads(client: &matrix_sdk::Client, room_id: &str, limit: u
 }
 
 /// Set our own presence (online, or offline to stop sharing activity).
+///
+/// Through `Client::set_presence`, which also makes it the presence every
+/// sync request carries (SDK 0.19: generated sync requests send the
+/// client's presence, online unless told otherwise) — a bare presence
+/// request was overridden by the next sync.
 pub async fn set_own_presence(client: &matrix_sdk::Client, online: bool) -> Result<(), AppError> {
-    use matrix_sdk::ruma::api::client::presence::set_presence;
     use matrix_sdk::ruma::presence::PresenceState;
-    let user_id = client.user_id().ok_or_else(|| AppError::Other("Not logged in".into()))?.to_owned();
     let state = if online { PresenceState::Online } else { PresenceState::Offline };
-    client.send(set_presence::v3::Request::new(user_id, state)).await
+    client.set_presence(state, None, true).await
         .map_err(|e| AppError::Other(format!("Couldn't set presence: {e}")))?;
     Ok(())
 }
@@ -995,11 +1042,8 @@ pub async fn set_status(
     state: matrix_sdk::ruma::presence::PresenceState,
     status: Option<&str>,
 ) -> Result<(), AppError> {
-    use matrix_sdk::ruma::api::client::presence::set_presence;
-    let user_id = client.user_id().ok_or_else(|| AppError::Other("Not logged in".into()))?.to_owned();
-    let mut request = set_presence::v3::Request::new(user_id, state);
-    request.status_msg = status.map(str::to_owned);
-    client.send(request).await
+    // Also the presence sync requests carry from now on (see `set_own_presence`).
+    client.set_presence(state, status.map(str::to_owned), true).await
         .map_err(|e| AppError::Other(format!("Couldn't set status: {e}")))?;
     Ok(())
 }
@@ -1038,7 +1082,11 @@ pub async fn get_room_members(client: &matrix_sdk::Client, room_id: &str) -> Res
     // the servers directly for small rooms.
     if result.len() <= PRESENCE_FETCH_LIMIT {
         use futures_util::StreamExt;
-        let ids: Vec<(usize, String)> = result.iter().map(|m| m.user_id.clone()).enumerate().collect();
+        // (The profile card still asks for anyone, each time it opens.)
+        let now = std::time::Instant::now();
+        let ids: Vec<(usize, String)> = result.iter().map(|m| m.user_id.clone()).enumerate()
+            .filter(|(_, uid)| !presence_unknown(uid, now))
+            .collect();
         let fetched: Vec<Option<(usize, crate::models::Presence)>> = futures_util::stream::iter(ids)
             .map(|(i, uid)| {
                 let client = client.clone();

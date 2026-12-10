@@ -51,6 +51,7 @@ Messages appear in IRC-style columns: **time | name | message**.
 - Consecutive messages from the same person within five minutes are grouped: the name is faded and the avatar is left out. You can turn this off in [Preferences](settings.md#preferences).
 - A **NEW** line marks where you stopped reading. Rooms open at that spot when there's something unread.
 - **Day dividers** separate days ("Today", "Yesterday", or the date).
+- Three or more **joins and leaves in a row** are one line: "alice, bob and carol joined · dave left". Someone who came and went in that stretch is told once ("joined and left"), and a long list ends "and N more". `/joinpart` hides them altogether.
 - Under a thread's first message, a summary shows the reply count and the latest reply. Click it to open the thread.
 - Small avatars under a message show **who has read up to there**. Hover them for names.
 - Messages that mention you, @room, or one of your keywords have a soft red background.

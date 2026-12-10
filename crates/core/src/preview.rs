@@ -5,6 +5,9 @@ use crate::models::UrlPreview;
 const PREVIEW_CACHE_LIMIT: usize = 500;
 
 /// Fetch an OpenGraph URL preview from the homeserver, with caching.
+///
+/// `Ok(None)`: the server has no preview for this URL. `Err`: the server
+/// couldn't be asked — the caller tries again sooner.
 pub async fn get_url_preview(
     client: &matrix_sdk::Client,
     cache: &std::sync::Mutex<std::collections::HashMap<String, String>>,
@@ -15,7 +18,14 @@ pub async fn get_url_preview(
 
     use matrix_sdk::ruma::api::client::authenticated_media::get_media_preview::v1::Request;
     let request = Request::new(url.to_string());
-    let response = match client.send(request).await { Ok(r) => r, Err(_) => return Ok(None) };
+    let response = match client.send(request).await {
+        Ok(r) => r,
+        // The server answered and has no preview (previews turned off, the
+        // page refused it): a verdict on the URL.
+        Err(matrix_sdk::HttpError::Api(_)) => return Ok(None),
+        // No answer at all (offline, timed out): says nothing about the URL.
+        Err(e) => return Err(AppError::Matrix(e.to_string())),
+    };
 
     let og: serde_json::Value = match &response.data { Some(raw) => serde_json::from_str(raw.get()).unwrap_or_default(), None => return Ok(None) };
 

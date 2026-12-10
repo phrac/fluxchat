@@ -331,6 +331,11 @@ impl FluxChat {
 
         // System messages (join/part/state changes)
         if msg.is_system() {
+            // A run of joins and leaves reads as one line.
+            let body = match self.joinpart_run(view_key, msg) {
+                Some(run) => std::borrow::Cow::Owned(crate::view::joinpart_summary(&run)),
+                None => std::borrow::Cow::Borrowed(msg.body.as_str()),
+            };
             return row![
                 text(time_str)
                     .font(self.msg_font())
@@ -338,7 +343,7 @@ impl FluxChat {
                     .color(theme::colors().text_dim)
                     .width(Length::Fixed(cols.time_w)),
                 Space::new().width(Length::Fixed(self.msg_content_indent() - cols.time_w - MSG_COL_GAP)),
-                text(&msg.body)
+                text(body)
                     .font(self.msg_font())
                     .size((fs - 1.0).max(11.0))
                     .color(theme::colors().text_dim)
@@ -840,7 +845,12 @@ impl FluxChat {
                         .width(vid_w)
                         .height(vid_h)
                         .content_fit(iced::ContentFit::Contain)
-                        .on_new_frame(Message::VideoNewFrame)
+                        // No `on_new_frame`: the widget publishes it on every
+                        // redraw until the frame is *drawn*, and iced runs a
+                        // redraw again after each message it produced — three
+                        // whole update + view passes per video frame, and a
+                        // warning in the log for each. The position comes
+                        // from `VideoTick` (a subscription) instead.
                         .on_end_of_stream(Message::VideoEndOfStream)
                         .into();
 

@@ -122,7 +122,7 @@ Ideas and pull requests are welcome.
 ### Rooms & spaces
 - Room list grouped by space, favourites, unread and mention badges
 - Command palette (Ctrl/Cmd+K): jump to rooms or run actions (`>` for actions only)
-- Alt+1–9 and Alt+Up/Down room hotkeys
+- Alt+1–9 and Alt+Up/Down room hotkeys, Ctrl+Tab back through recent rooms, ⌘W / Ctrl+Shift+W to close the pane in front
 - Space management: browse, join, add, remove and create rooms; edit the space
 - Room settings: name, topic, icon, notifications, spaces
 - Join requests (ask to join): approve, deny, or deny and ban from a live bar above the room
@@ -226,7 +226,7 @@ android/  Android agent companion (Kotlin, Jetpack Compose)
 | Component | Library |
 |-----------|---------|
 | UI | Iced 0.14 (wgpu) |
-| Matrix | matrix-rust-sdk 0.18, matrix-sdk-ui 0.18 (sliding sync) |
+| Matrix | matrix-rust-sdk 0.19, matrix-sdk-ui 0.19 (sliding sync) |
 | Encryption | vodozemac |
 | Calls | LiveKit 0.7 (MatrixRTC), cpal 0.15 |
 | Voice messages | opus + ogg |

@@ -41,6 +41,7 @@ mod update_settings;
 mod update_spaces;
 mod view;
 mod view_gallery;
+mod view_help;
 mod view_input;
 mod view_members;
 mod view_messages;

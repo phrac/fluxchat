@@ -1011,6 +1011,155 @@ pub(crate) mod flow_tests {
         click(app, a, Message::Batch(vec![Message::PaneFocus(a), Message::PaneSplit(Axis::Horizontal)]));
     }
 
+    fn rooms(ids: &[&str]) -> Vec<fluxchat_core::RoomInfo> {
+        ids.iter().map(|id| fluxchat_core::RoomInfo { room_id: id.to_string(), ..Default::default() }).collect()
+    }
+
+    #[tokio::test]
+    async fn ctrl_tab_walks_back_through_recent_rooms_and_settles_when_ctrl_is_let_go() {
+        let mut app = app();
+        app.rooms = rooms(&["!a:x", "!b:x", "!c:x"]);
+        for room in ["!a:x", "!b:x", "!c:x"] {
+            let _ = app.update(Message::SelectRoom(room.into()));
+        }
+        assert_eq!(app.recent_rooms, ["!c:x", "!b:x", "!a:x"]);
+
+        // One press and release: the room before this one, like Alt+Tab.
+        let _ = app.update(Message::RecentRoom(1));
+        assert_eq!(app.selected_room_id.as_deref(), Some("!b:x"));
+        assert_eq!(app.recent_rooms, ["!c:x", "!b:x", "!a:x"], "not reshuffled mid-walk");
+        let _ = app.update(Message::RecentRoomCommit);
+        assert_eq!(app.recent_rooms, ["!b:x", "!c:x", "!a:x"]);
+        // So pressing it again goes back where you were.
+        let _ = app.update(Message::RecentRoom(1));
+        let _ = app.update(Message::RecentRoomCommit);
+        assert_eq!(app.selected_room_id.as_deref(), Some("!c:x"));
+
+        // Ctrl held, Tab twice: two rooms back; Shift steps the other way; it wraps.
+        let _ = app.update(Message::RecentRoom(1));
+        let _ = app.update(Message::RecentRoom(1));
+        assert_eq!(app.selected_room_id.as_deref(), Some("!a:x"));
+        let _ = app.update(Message::RecentRoom(-1));
+        assert_eq!(app.selected_room_id.as_deref(), Some("!b:x"));
+        let _ = app.update(Message::RecentRoom(1));
+        let _ = app.update(Message::RecentRoom(1));
+        assert_eq!(app.selected_room_id.as_deref(), Some("!c:x"), "past the oldest: back to where it started");
+        let _ = app.update(Message::RecentRoom(-1));
+        let _ = app.update(Message::RecentRoomCommit);
+        assert_eq!(app.selected_room_id.as_deref(), Some("!a:x"));
+        assert_eq!(app.recent_rooms, ["!a:x", "!c:x", "!b:x"]);
+    }
+
+    #[tokio::test]
+    async fn recent_rooms_skip_rooms_you_left_and_a_walk_ends_when_the_window_loses_the_keyboard() {
+        let mut app = app();
+        app.rooms = rooms(&["!a:x", "!b:x", "!c:x"]);
+        for room in ["!a:x", "!b:x", "!c:x"] {
+            let _ = app.update(Message::SelectRoom(room.into()));
+        }
+        // A thread of a room counts as that room, not as a stop of its own.
+        let thread = fluxchat_core::timeline::thread_key("!c:x", "$root");
+        let _ = app.update(Message::OpenAt(thread.clone(), Placement::Here));
+        assert_eq!(app.selected_room_id.as_deref(), Some(thread.as_str()), "the thread is the main view");
+        assert_eq!(app.recent_rooms, ["!c:x", "!b:x", "!a:x"]);
+
+        // Left !b: the walk goes straight to !a.
+        app.rooms = rooms(&["!a:x", "!c:x"]);
+        let _ = app.update(Message::RecentRoom(1));
+        assert_eq!(app.active_real_room(), Some("!a:x"));
+        // Ctrl is let go while another app has the keyboard: we never hear it.
+        let _ = app.update(Message::WindowFocusChanged(false));
+        assert!(app.recent_cycle.is_none());
+        assert_eq!(app.recent_rooms.first().map(String::as_str), Some("!a:x"));
+
+        // Nothing to walk with a single room.
+        let mut app = super::flow_tests::app();
+        app.rooms = rooms(&["!a:x"]);
+        let _ = app.update(Message::SelectRoom("!a:x".into()));
+        let _ = app.update(Message::RecentRoom(1));
+        assert!(app.recent_cycle.is_none());
+        assert_eq!(app.selected_room_id.as_deref(), Some("!a:x"));
+    }
+
+    #[tokio::test]
+    async fn rooms_you_stopped_using_are_let_go_and_the_ones_in_use_are_not() {
+        let row = |id: &str| fluxchat_core::MessageInfo { event_id: id.into(), sender: "@u:x".into(), body: "hi".into(), ..Default::default() };
+        let mut app = app();
+        let ids: Vec<String> = (0..30).map(|i| format!("!r{i}:x")).collect();
+        app.rooms = rooms(&ids.iter().map(String::as_str).collect::<Vec<_>>());
+        // Thirty rooms visited one after the other, each loaded as it opens.
+        for id in &ids {
+            let _ = app.update(Message::SelectRoom(id.clone()));
+            app.messages_by_room.insert(id.clone(), vec![row("$m")]);
+            app.members_by_room.insert(id.clone(), Vec::new());
+        }
+        app.drafts.insert("!r5:x".into(), "half a thought".into());
+        // An agent's room (followed in the background), one with a message
+        // still on its way, one in another pane, and one in another window.
+        app.agent_rooms = vec!["!r0:x".into()];
+        app.messages_by_room.get_mut("!r1:x").unwrap().push(fluxchat_core::MessageInfo {
+            event_id: "~local-1".into(), body: "sending".into(), ..Default::default()
+        });
+        let _ = app.update(Message::OpenAt("!r2:x".into(), Placement::Right));
+        let _ = app.update(Message::SelectRoom("!r29:x".into()));
+        let _ = app.update(Message::OpenAt("!r3:x".into(), Placement::NewWindow));
+        let _ = app.update(Message::WindowSelect(0));
+        // A thread of an idle room on screen keeps its room.
+        let thread = fluxchat_core::timeline::thread_key("!r4:x", "$root");
+        let _ = app.update(Message::OpenAt(thread.clone(), Placement::Right));
+        app.messages_by_room.insert(thread.clone(), vec![row("$root")]);
+
+        let _ = app.release_idle_rooms();
+        let loaded = |app: &FluxChat, id: &str| app.messages_by_room.contains_key(id);
+        for kept in ["!r0:x", "!r1:x", "!r2:x", "!r3:x", "!r4:x", "!r29:x"] {
+            assert!(loaded(&app, kept), "{kept} is in use and was let go");
+        }
+        assert!(loaded(&app, &thread));
+        // The recently used ones stay too; the long unvisited ones are gone.
+        assert!(loaded(&app, "!r25:x") && loaded(&app, "!r20:x"));
+        assert!(!loaded(&app, "!r5:x") && !loaded(&app, "!r6:x"));
+        assert!(!app.members_by_room.contains_key("!r5:x"));
+        let rooms_loaded = app.messages_by_room.keys().filter(|k| !k.starts_with("thread::")).count();
+        assert!(rooms_loaded <= app.recent_rooms.len() + 5, "{rooms_loaded} rooms still loaded");
+        // What you typed there is not part of what's let go.
+        assert_eq!(app.drafts.get("!r5:x").map(String::as_str), Some("half a thought"));
+        // Opening one again asks for its messages, as for a room never opened.
+        let _ = app.update(Message::SelectRoom("!r5:x".into()));
+        assert_eq!(app.selected_room_id.as_deref(), Some("!r5:x"));
+        assert!(!loaded(&app, "!r5:x"), "nothing pretends to be loaded until the timeline answers");
+        // (That visit pushed the oldest recent room out.) Once they're gone
+        // there is nothing more to let go, and no work.
+        let _ = app.release_idle_rooms();
+        assert_eq!(app.release_idle_rooms().units(), 0);
+    }
+
+    #[tokio::test]
+    async fn close_view_closes_the_pane_then_the_window_then_the_side_panel() {
+        let mut app = app();
+        let _ = app.update(Message::SelectRoom("!a:x".into()));
+        app.threads_open = true;
+        // Two panes: the focused one goes, the panel stays.
+        let _ = app.update(Message::PaneSplit(Axis::Vertical));
+        assert_eq!(app.window().grid.len(), 2);
+        let _ = app.update(Message::CloseView);
+        assert_eq!(app.window().grid.len(), 1);
+        assert!(app.threads_open);
+        let _ = app.update(Message::SelectRoom("!a:x".into()));
+        // A second window with one pane: the window goes.
+        let _ = app.update(Message::WindowNew);
+        assert_eq!(app.windows.len(), 2);
+        let _ = app.update(Message::CloseView);
+        assert_eq!(app.windows.len(), 1);
+        assert!(app.threads_open);
+        // One pane, one window: the side panel.
+        let _ = app.update(Message::CloseView);
+        assert!(!app.threads_open);
+        // Nothing left to close: nothing happens (the room stays).
+        let _ = app.update(Message::CloseView);
+        assert_eq!(app.windows.len(), 1);
+        assert_eq!(app.selected_room_id.as_deref(), Some("!a:x"));
+    }
+
     #[tokio::test]
     async fn split_keeps_focus_and_opens_no_palette() {
         let mut app = app();
