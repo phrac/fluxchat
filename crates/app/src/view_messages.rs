@@ -298,6 +298,26 @@ impl FluxChat {
     /// One timeline row. `view_key` is the view it's shown in (the main view
     /// or a side pane), used for every room-scoped lookup and action.
     pub(crate) fn view_message<'a>(&'a self, view_key: &'a str, msg: &'a fluxchat_core::MessageInfo, continuation: bool) -> Element<'a, Message> {
+        // The first row of an agent's work carries the line that folds it
+        // (work_fold.rs): alone while the fold is shut — the list left the
+        // other rows out — and over the row itself while it is open.
+        let Some(fold) = self.work_fold(view_key, msg) else {
+            return self.view_message_row(view_key, msg, continuation);
+        };
+        let line = row![
+            Space::new().width(Length::Fixed(self.msg_content_indent())),
+            self.view_work_toggle(view_key, &fold),
+        ]
+        .padding([2, 0])
+        .width(Fill);
+        if fold.open {
+            column![line, self.view_message_row(view_key, msg, continuation)].width(Fill).into()
+        } else {
+            line.into()
+        }
+    }
+
+    fn view_message_row<'a>(&'a self, view_key: &'a str, msg: &'a fluxchat_core::MessageInfo, continuation: bool) -> Element<'a, Message> {
         let fs = self.msg_font_size;
         let cols = self.msg_columns();
         // Timestamp

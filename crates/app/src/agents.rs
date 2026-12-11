@@ -291,7 +291,7 @@ pub(crate) fn sent_ms(m: &MessageInfo) -> u64 {
     m.timestamp.saturating_mul(1000)
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -339,19 +339,25 @@ fn add_run_pane(w: &mut crate::panes::Window, key: String) {
 /// a fenced block instead (on Matrix, which renders code): `💻 terminal` then
 /// the command in a fence, or just the fence for back-to-back commands. A
 /// block is one step, `💻 {command}`, replacing the header before it.
+/// A log that goes on from the bubble before it can open with such blocks
+/// (the header stayed behind), and a repeated command gets a `(×2)` line of
+/// its own after its block.
 pub fn progress_steps(body: &str) -> Option<Vec<String>> {
     let lines: Vec<&str> = body.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     let mut steps: Vec<String> = Vec::new();
     let mut emoji = "\u{1f4bb}".to_string();
+    // A step line seen: code with none anywhere is an answer, not a log.
+    let mut named = false;
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
         if line.starts_with("```") {
-            // A command belongs to a step log only after a step (its header or an earlier tool).
-            if steps.is_empty() {
+            let end = (i + 1..lines.len()).find(|&j| lines[j].starts_with("```"))?;
+            // Before any step line only a command as the gateway writes it:
+            // one line.
+            if !named && end != i + 2 {
                 return None;
             }
-            let end = (i + 1..lines.len()).find(|&j| lines[j].starts_with("```"))?;
             let cmd = lines[i + 1..end].join(" ");
             if cmd.is_empty() {
                 return None;
@@ -366,12 +372,26 @@ pub fn progress_steps(body: &str) -> Option<Vec<String>> {
             i = end + 1;
         } else if is_step(line) {
             steps.push(line.to_string());
+            named = true;
             i += 1;
         } else {
-            return None;
+            match steps.last_mut() {
+                Some(last) if is_repeat_mark(line) => {
+                    last.push(' ');
+                    last.push_str(line);
+                    i += 1;
+                }
+                _ => return None,
+            }
         }
     }
-    (!steps.is_empty()).then_some(steps)
+    (named && !steps.is_empty()).then_some(steps)
+}
+
+/// `(×2)`: the line the gateway puts after a command it ran again.
+fn is_repeat_mark(line: &str) -> bool {
+    line.strip_prefix("(\u{d7}").and_then(|l| l.strip_suffix(')'))
+        .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
 }
 
 /// The agent's runtime info from Hermes's footer (`/footer on`): the last
@@ -1116,6 +1136,56 @@ impl FluxChat {
             .map(|(_, rt)| rt.clone())
     }
 
+    /// The state the agent's reactions give request `msg`, seen in view
+    /// `key`. A thread's own timeline never hears of reactions on its *root*:
+    /// the SDK files a reaction under a thread only when the event it is on
+    /// is a reply in that thread (`event_cache/caches/aggregator.rs`), and
+    /// the root is the request that started the session. So a thread view
+    /// also asks the room's copy of the message, and whichever is further
+    /// along wins — otherwise the ✅ that ends a run was invisible exactly
+    /// where the run's bar is shown, and a status the gateway left at
+    /// `working` kept it "working" until the stall sweep two hours later.
+    pub(crate) fn request_state_in(&self, key: &str, h: &Harness, msg: &MessageInfo, agent: &str) -> Option<RunState> {
+        let here = request_state(h, msg, agent);
+        if matches!(here, Some(RunState::Done | RunState::Failed)) {
+            return here;
+        }
+        let Some((room, _)) = parse_thread_key(key) else { return here };
+        self.messages_by_room.get(room)
+            .and_then(|msgs| msgs.iter().find(|m| m.event_id == msg.event_id))
+            .and_then(|m| request_state(h, m, agent))
+            .or(here)
+    }
+
+    /// Look again at the runs of room `room`'s thread views that are open:
+    /// what ends a session's first run — the agent's ✅ on the request — only
+    /// ever arrives in the room's timeline (see `request_state_in`), so the
+    /// thread's own messages don't change when it does. Returns each view
+    /// with its new prompts, to announce.
+    pub(crate) fn refresh_thread_views_of(&mut self, room: &str) -> Vec<(String, Vec<String>)> {
+        if parse_thread_key(room).is_some() {
+            return Vec::new();
+        }
+        let prefix = format!("thread::{room}::");
+        let views: Vec<String> = self.messages_by_room.keys().filter(|k| k.starts_with(&prefix)).cloned().collect();
+        views.into_iter().map(|view| {
+            let prompts = self.refresh_agent_state(&view);
+            (view, prompts)
+        }).collect()
+    }
+
+    /// Whether the newest status the agent gave for protocol run `run_id` in
+    /// view `key` still says `working` (for the log: a run that ended by
+    /// reaction with its status left like that was never settled by the
+    /// gateway).
+    fn status_left_working(&self, key: &str, agent: &str, run_id: &str) -> bool {
+        self.messages_by_room.get(key).into_iter().flatten()
+            .filter(|m| m.sender == agent)
+            .filter_map(|m| Protocol::of(m).filter(|p| p.choices.is_empty() && p.run.as_deref() == Some(run_id)))
+            .next_back()
+            .is_some_and(|p| p.run_state() == Some(RunState::Working))
+    }
+
     /// Runs as the agent describes them (agent protocol) in a view's
     /// messages: per run, its latest status. Threaded requests go under
     /// their thread key; in a thread view, the thread's own key.
@@ -1150,7 +1220,15 @@ impl FluxChat {
         let in_thread = parse_thread_key(key).is_some();
         let room = real_room_id(key);
         latest.into_iter().filter_map(|(run_id, (m, p))| {
-            let request = msgs.iter().find(|r| r.event_id == run_id);
+            // (A thread view may not hold the request: its own timeline
+            // loads the root last, and after a start not at all until you
+            // page back to it. The room's copy dates and closes the run just
+            // as well — without it the thread took a run the room had
+            // rightly ended and showed it as working again.)
+            let request = msgs.iter().find(|r| r.event_id == run_id).or_else(|| {
+                let (room, _) = parse_thread_key(key)?;
+                self.messages_by_room.get(room)?.iter().find(|r| r.event_id == run_id)
+            });
             // Seen from the room, a run belongs to its thread: the one its
             // request started, the one the request was asked in (a follow-up
             // in a session), or the one its status message is in. Filed under
@@ -1184,7 +1262,7 @@ impl FluxChat {
             // always lands, and a new run is always a new request event.
             if state == RunState::Working {
                 if let Some(closed) = request
-                    .and_then(|r| request_state(h, r, agent))
+                    .and_then(|r| self.request_state_in(key, h, r, agent))
                     .filter(|s| matches!(s, RunState::Done | RunState::Failed))
                 {
                     state = closed;
@@ -1270,6 +1348,7 @@ impl FluxChat {
         }
         for (k, run) in merged {
             let old = self.agent_runs.states.get(&k).cloned();
+            let old_state = old.as_ref().map(|r| r.state);
             // Nothing here for a run this view can't speak for — the message
             // that dated it isn't among the view's (a thread just opened and
             // still loading, a timeline cut short by a gap in sync and
@@ -1356,6 +1435,22 @@ impl FluxChat {
                     }
                 }
             }
+            // In the log file, so "it said working and wasn't" can be
+            // answered from what happened: each change of a run's state, and
+            // whether the agent's own status agreed when it ended.
+            // (Not history read in at a start: only changes of a live run.)
+            let (was, is) = (old_state, run.as_ref().map(|r| r.state));
+            let live = |s: Option<RunState>| matches!(s, Some(RunState::Working | RunState::NeedsYou));
+            if was != is && (live(was) || live(is)) {
+                let unsettled = run.as_ref()
+                    .filter(|r| matches!(r.state, RunState::Done | RunState::Failed))
+                    .and_then(|r| Some((r, r.run_id.as_deref()?)))
+                    .is_some_and(|(r, id)| self.status_left_working(key, &r.agent, id));
+                tracing::info!(
+                    "agent run {k}: {was:?} -> {is:?} (seen from {key}{})",
+                    if unsettled { "; ended by reaction, its status message still says working" } else { "" },
+                );
+            }
             self.agent_runs.set(k, run);
         }
         self.agent_runs.recount_needs_you();
@@ -1378,7 +1473,7 @@ impl FluxChat {
         let session = || msgs.iter().filter(|m| in_session(m, view, k));
         let failed = session()
             .find(|m| m.sender == self.user_id && sent_ms(m) == old.since)
-            .and_then(|m| request_state(&h, m, &old.agent)) == Some(RunState::Failed);
+            .and_then(|m| self.request_state_in(view, &h, m, &old.agent)) == Some(RunState::Failed);
         let ended = last_word(session().filter(|m| sent_ms(m) < next), &old.agent, old.since).unwrap_or(next);
         let state = if failed { RunState::Failed } else { RunState::Done };
         self.end_run_record(k, old, state.label(), ended.min(next));
@@ -1423,7 +1518,7 @@ impl FluxChat {
             // (A stop command is never one: answered with ✅ when nothing
             // was running, it would stand in for the run it didn't stop.)
             let latest = msgs.iter().rev().filter(|m| m.sender == me && !is_stop_command(&m.body, h))
-                .find_map(|m| request_state(h, m, &agent).map(|s| RunInfo::new(s, sent_ms(m))));
+                .find_map(|m| self.request_state_in(key, h, m, &agent).map(|s| RunInfo::new(s, sent_ms(m))));
             // With no request to date it from (a harness without status
             // reactions), the run starts at its prompt: `now` made it a new
             // run — and a new history record — on every refresh.
@@ -3187,6 +3282,20 @@ mod tests {
         );
         assert_eq!(progress_steps("```\nfn main() {}\n```"), None, "code alone is an answer");
         assert_eq!(progress_steps("💻 terminal\n```\nls"), None, "an unclosed fence");
+        // A bubble that goes on from the one before opens with the commands,
+        // and a command run again gets a line saying so (2026-12-10: both
+        // were drawn as raw code, and read as part of the answer).
+        assert_eq!(
+            progress_steps("```\nssh ryzen 'pgrep -f main'\n```\n```\nssh ryzen 'kill 1'; sleep 3; ss...\n```\n\n🐍 Running code import json, ..."),
+            Some(vec!["💻 ssh ryzen 'pgrep -f main'".to_string(), "💻 ssh ryzen 'kill 1'; sleep 3; ss...".into(), "🐍 Running code import json, ...".into()]),
+        );
+        assert_eq!(
+            progress_steps("💻 terminal\n\n```\ncurl -s http://x/hist...\n```\n```\nrocm-smi --s...\n```\n\n(×2)\n\n```\npgrep -f main\n```"),
+            Some(vec!["💻 curl -s http://x/hist...".to_string(), "💻 rocm-smi --s... (×2)".into(), "💻 pgrep -f main".into()]),
+        );
+        assert_eq!(progress_steps("```\nfn main() {\n    run();\n}\n```\n✅ Fixed"), None, "an answer that opens with code");
+        assert_eq!(progress_steps("```\nmake\n```\n```\nmake test\n```"), None, "commands with no step named are code");
+        assert_eq!(progress_steps("(×2)"), None);
     }
 
     #[tokio::test]
@@ -3465,6 +3574,71 @@ mod tests {
         app.messages_by_room.insert(tk.clone(), vec![ask, bubble]);
         app.refresh_agent_state(&tk);
         assert_eq!(app.run_state(&tk), Some(RunState::Done));
+    }
+
+    #[tokio::test]
+    async fn the_done_reaction_on_a_sessions_first_request_ends_the_run_in_its_open_thread() {
+        // 2026-12-10, a session thread open in front: the agent had answered,
+        // ✅'d the request and taken its 👀 back, and the bar still said
+        // "working · 6m". A thread's own timeline never gets the reactions on
+        // its root (the request that started the session) — they only arrive
+        // in the room's — and the run had a second progress bubble the
+        // gateway never settled, so nothing the thread could see ended it.
+        let mut app = agent_app();
+        app.prefs.agent_harness.insert("@bot:x".into(), "hermes".into());
+        let now = now_ms();
+        let tk = thread_key("!r:x", "$ask");
+        let update = |key: &str, msgs: Vec<MessageInfo>| {
+            Message::SyncEvent(crate::message::SyncEvent::MessagesUpdated(key.into(), msgs))
+        };
+        // The request as each timeline has it: reactions in the room only.
+        let request = |reactions: &[&str]| MessageInfo {
+            reactions: reactions.iter().map(|e| react(e, &["@bot:x"])).collect(),
+            thread_count: Some(1),
+            ..msg("$ask", "@me:x", now - 240_000)
+        };
+        let reply = |id: &str, ago: u64, status: Option<&str>| MessageInfo {
+            thread_root: Some("$ask".into()),
+            agent: status.map(|s| serde_json::json!({"v": 1, "run": "$ask", "state": s})),
+            ..msg(id, "@bot:x", now - ago)
+        };
+        let going = vec![reply("$bubble", 230_000, Some("working")), reply("$bubble2", 120_000, Some("working"))];
+        let room = |reactions: &[&str], replies: &[MessageInfo]| [vec![request(reactions)], replies.to_vec()].concat();
+        let thread = |replies: &[MessageInfo]| [vec![request(&[])], replies.to_vec()].concat();
+        let _ = app.update(update("!r:x", room(&[WORKING], &going)));
+        let _ = app.update(update(&tk, thread(&going)));
+        assert_eq!(app.run_state(&tk), Some(RunState::Working));
+        // The answer: the first bubble is settled, the second is left as it
+        // was, and the reply itself says nothing about the run.
+        let over = vec![reply("$bubble", 230_000, Some("done")), reply("$bubble2", 120_000, Some("working")), reply("$answer", 5_000, None)];
+        let _ = app.update(update(&tk, thread(&over)));
+        assert_eq!(app.run_state(&tk), Some(RunState::Working), "nothing in the thread says it ended");
+        // The ✅ arrives — in the room's timeline, the thread's doesn't change.
+        let _ = app.update(update("!r:x", room(&[DONE], &over)));
+        assert_eq!(app.run_state(&tk), Some(RunState::Done));
+        assert!(app.live_run(&tk).is_none(), "and the bar goes");
+
+        // After a restart the thread's own list doesn't hold the request at
+        // all (the root loads last): the room had the run as done, and the
+        // thread view opening must not take it back to "working · 47m".
+        let mut app = agent_app();
+        app.prefs.agent_harness.insert("@bot:x".into(), "hermes".into());
+        let _ = app.update(update("!r:x", room(&[DONE], &over)));
+        assert_eq!(app.run_state(&tk), Some(RunState::Done));
+        let _ = app.update(update(&tk, over.clone()));
+        assert_eq!(app.run_state(&tk), Some(RunState::Done));
+        assert!(app.live_run(&tk).is_none());
+
+        // A gateway that says nothing through the protocol: the thread view
+        // has the run at all only through the room's copy of the request.
+        let mut app = agent_app();
+        app.prefs.agent_harness.insert("@bot:x".into(), "hermes".into());
+        let said = vec![reply("$step", 200_000, None)];
+        let _ = app.update(update("!r:x", room(&[WORKING], &said)));
+        let _ = app.update(update(&tk, thread(&said)));
+        assert_eq!(app.run_state(&tk), Some(RunState::Working));
+        let _ = app.update(update("!r:x", room(&[FAILED], &said)));
+        assert_eq!(app.run_state(&tk), Some(RunState::Failed));
     }
 
     #[tokio::test]

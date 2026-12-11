@@ -42,7 +42,7 @@ fluxchat reads what agents are doing and gives you controls for it. Mark a user 
 - The agent's **`/commands` autocomplete** and are sent the way its harness expects; skills pass straight through.
 - **Ctrl+R** searches what you've sent; **`/snippet`** saves prompts you reuse.
 - **Each request opens its own thread** beside the room as the agent starts it.
-- Long answers and step logs fold; code blocks copy in one click; diffs are highlighted; PDFs preview.
+- An agent's work (tool calls, notes, heartbeats) folds under one line once it has answered; long answers and step logs fold; code blocks copy in one click; diffs are highlighted; PDFs preview.
 - **Hold the mic to talk**: a voice prompt, sent on release, into the thread you're in.
 
 **On your phone.** An [Android companion app](docs/android.md) (early) shows your agents' rooms as cards of their sessions (state, latest step, a summary of the answer), pins sessions so they stay on top, starts sessions from a widget, Quick Settings or by voice, sends and opens photos and files (and takes shares from other apps), answers approvals and questions straight from notifications, and stops or steers runs. Push goes through UnifiedPush (ntfy), without Google. Desktop and phone share your agent list through your Matrix account.
@@ -83,7 +83,7 @@ Ideas and pull requests are welcome.
 - Task board in agent rooms; Runs dialog across rooms; a watch window that tiles active runs and follows new ones
 - Approvals, pickers and text questions (Hermes's clarify) as buttons; notifications when an agent waits on you or a long run finishes
 - New agent threads open beside the room as they start; for agents that answer in threads (Hermes), as soon as they pick up your message, with the run bar and Stop in that thread
-- Step logs and long answers folded; runtime footers moved to the chip and status bar
+- An agent's work folded under "Worked for …" once it has answered; step logs and long answers folded; runtime footers moved to the chip and status bar
 - Prompt history (Ctrl+R) and snippets (`/snippet`), kept encrypted
 - Rooms with several agents: a chip each, who you're talking to, hand-offs you can follow
 - Ask every agent in a room the same thing and compare their answers side by side, or open their threads in panes

@@ -62,6 +62,9 @@ pub struct Prefs {
     pub agent_busy_mode: crate::agents::BusyMode,
     /// Notify when an agent run of 30 s or more finishes (when you're not looking).
     pub notify_agent_done: bool,
+    /// Fold an agent's work (tool calls, notes, heartbeats) under one line
+    /// once it has answered (work_fold.rs).
+    pub fold_agent_work: bool,
     /// Users you said aren't agents (no "looks like an AI agent" suggestion).
     pub not_agents: Vec<String>,
     /// Spend limit per agent (budgets.rs).
@@ -112,6 +115,7 @@ impl Default for Prefs {
             follow_agent_threads: true,
             agent_busy_mode: crate::agents::BusyMode::Send,
             notify_agent_done: true,
+            fold_agent_work: true,
             not_agents: Vec::new(),
             agent_budgets: std::collections::HashMap::new(),
         }

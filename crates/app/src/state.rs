@@ -401,6 +401,13 @@ pub struct FluxChat {
     pub threads_active_only: bool,
     /// Agent step logs and long answers shown in full (event IDs; folded by default).
     pub expanded_agent: HashSet<String>,
+    /// Folds of an agent's work you opened or shut yourself (work_fold.rs):
+    /// the fold's first work row → open. Anything else is as the preference
+    /// has it.
+    pub work_open: HashMap<String, bool>,
+    /// Tool calls per agent message (event → body length, steps), so the
+    /// message list doesn't parse every step log on every draw.
+    pub work_steps_memo: std::cell::RefCell<HashMap<String, (usize, usize)>>,
     /// tmux-style windows, each a grid of panes (see `panes.rs`).
     pub windows: Vec<crate::panes::Window>,
     pub active_window: usize,
@@ -895,6 +902,8 @@ impl FluxChat {
             agent_list_loaded: false,
             threads_active_only: false,
             expanded_agent: HashSet::new(),
+            work_open: HashMap::new(),
+            work_steps_memo: Default::default(),
             agent_runs: Default::default(),
             windows: vec![crate::panes::Window::new(None)],
             active_window: 0,

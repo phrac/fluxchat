@@ -1802,6 +1802,9 @@ impl FluxChat {
     pub(crate) fn visible_rows<'m>(&self, room_id: &str, msgs: &'m [fluxchat_core::MessageInfo]) -> Vec<&'m fluxchat_core::MessageInfo> {
         let is_thread_view = room_id.starts_with("thread::");
         let rows = msgs.iter().filter(|m| self.row_shown(is_thread_view, m)).collect::<Vec<_>>();
+        // An agent's work on a request it has answered is one row: its
+        // first, which `view_message` draws as the fold (work_fold.rs).
+        let rows = self.fold_work(room_id, rows);
         // A day whose events are all hidden (thread replies, edits) would
         // leave its divider over nothing.
         let mut out = Vec::with_capacity(rows.len());
@@ -1824,7 +1827,7 @@ impl FluxChat {
 
     /// Whether the view shows this row at all (preferences, ignored users,
     /// thread replies outside their thread).
-    fn row_shown(&self, is_thread_view: bool, m: &fluxchat_core::MessageInfo) -> bool {
+    pub(crate) fn row_shown(&self, is_thread_view: bool, m: &fluxchat_core::MessageInfo) -> bool {
         use fluxchat_core::RowKind;
         let p = &self.prefs;
         m.event_id != fluxchat_core::timeline::READ_MARKER_ID

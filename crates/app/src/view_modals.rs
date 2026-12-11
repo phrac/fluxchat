@@ -709,6 +709,17 @@ impl FluxChat {
                     })
             },
             ui::divider(),
+            {
+                let base = p.clone();
+                ui::toggle_row("Fold an agent's work once it has answered",
+                    "Tool calls, notes along the way and heartbeats go under one line you can click to open. Off: shown in full, and the line still folds them",
+                    p.fold_agent_work, move |v| {
+                        let mut p = base.clone();
+                        p.fold_agent_work = v;
+                        Message::SetPrefs(Box::new(p))
+                    })
+            },
+            ui::divider(),
         ]
         .spacing(10);
         if p.agents.is_empty() {

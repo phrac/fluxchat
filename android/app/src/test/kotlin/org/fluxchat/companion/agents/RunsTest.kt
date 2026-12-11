@@ -91,6 +91,19 @@ class RunsTest {
         )
         assertNull("code alone is an answer", Runs.progressSteps("```\nfn main() {}\n```"))
         assertNull("an unclosed fence", Runs.progressSteps("💻 terminal\n```\nls"))
+        // A bubble that goes on from the one before opens with the commands,
+        // and a command run again gets a line saying so (as the desktop).
+        assertEquals(
+            listOf("💻 ssh ryzen 'pgrep -f main'", "💻 ssh ryzen 'kill 1'; sleep 3; ss...", "🐍 Running code import json, ..."),
+            Runs.progressSteps("```\nssh ryzen 'pgrep -f main'\n```\n```\nssh ryzen 'kill 1'; sleep 3; ss...\n```\n\n🐍 Running code import json, ..."),
+        )
+        assertEquals(
+            listOf("💻 curl -s http://x/hist...", "💻 rocm-smi --s... (×2)", "💻 pgrep -f main"),
+            Runs.progressSteps("💻 terminal\n\n```\ncurl -s http://x/hist...\n```\n```\nrocm-smi --s...\n```\n\n(×2)\n\n```\npgrep -f main\n```"),
+        )
+        assertNull("an answer that opens with code", Runs.progressSteps("```\nfn main() {\n    run();\n}\n```\n✅ Fixed"))
+        assertNull("commands with no step named are code", Runs.progressSteps("```\nmake\n```\n```\nmake test\n```"))
+        assertNull(Runs.progressSteps("(×2)"))
         assertTrue(Runs.isEmoji("⚙️"))
         assertTrue(Runs.isEmoji("👩‍💻"))
         assertFalse(Runs.isEmoji("ok"))

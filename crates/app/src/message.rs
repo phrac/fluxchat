@@ -183,6 +183,8 @@ pub enum Message {
     WatchRun(String),
     /// Unfold / fold an agent's step log or long answer.
     ToggleAgentFold(String),
+    /// Open (true) or shut the fold of an agent's work kept under this event.
+    ToggleWork(String, bool),
     /// A click on a room / thread row: `OpenAt(key, Right)` with Cmd/Ctrl
     /// held, else the row's plain message.
     ListClick(String, Box<Message>),

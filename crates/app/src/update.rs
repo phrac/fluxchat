@@ -694,6 +694,8 @@ impl FluxChat {
                 self.selected_space_id = None;
                 self.messages_by_room.clear();
                 self.members_by_room.clear();
+                self.work_open.clear();
+                self.work_steps_memo.borrow_mut().clear();
                 self.read_rooms.clear();
                 self.read_anchor = None;
                 self.read_anchor_pending = None;
@@ -1176,6 +1178,8 @@ impl FluxChat {
                     let follow = self.thread_to_follow(&room_id, &merged);
                     self.messages_by_room.insert(room_id.clone(), merged);
                     let new_prompts = self.refresh_agent_state(&room_id);
+                    // The room's reactions end runs its open threads show.
+                    let thread_prompts = self.refresh_thread_views_of(&room_id);
                     self.capture_run_texts(&room_id);
                     let compare_threads = self.load_compare_threads();
                     let anchor_scroll = if capture_anchor {
@@ -1218,6 +1222,9 @@ impl FluxChat {
                         tasks.push(self.open_at(thread, crate::panes::Placement::Follow));
                     }
                     self.announce_prompts(&room_id, &new_prompts);
+                    for (view, prompts) in &thread_prompts {
+                        self.announce_prompts(view, prompts);
+                    }
                     self.announce_finished();
                     tasks.push(self.export_if_pending(&room_id));
                     tasks.push(self.follow_started_runs());
@@ -2234,6 +2241,9 @@ impl FluxChat {
                 if !self.expanded_agent.remove(&event_id) {
                     self.expanded_agent.insert(event_id);
                 }
+            }
+            Message::ToggleWork(head, open) => {
+                self.work_open.insert(head, open);
             }
             Message::NotAnAgent(user) => {
                 let mut p = self.prefs.clone();
@@ -4444,6 +4454,10 @@ impl FluxChat {
             }
             Message::JumpToEvent(event_id) => {
                 self.highlight_event_id = Some(event_id.clone());
+                // A message folded away with the rest of an agent's work.
+                if let Some(view) = self.selected_room_id.clone() {
+                    self.unfold_work_for(&view, &event_id);
+                }
                 // A thread reply has no row in its room's view: open the
                 // thread and go to it there.
                 let in_thread = self.selected_room_id.as_ref()

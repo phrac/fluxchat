@@ -140,18 +140,22 @@ object Runs {
         val lines = body.lines().map { it.trim() }.filter { it.isNotEmpty() }
         val steps = ArrayList<String>()
         var emoji = "💻"
+        // A step line seen: code with none anywhere is an answer, not a log.
+        var named = false
         var i = 0
         while (i < lines.size) {
             val line = lines[i]
             if (line.startsWith("```")) {
-                // A command belongs to a step log only after a step (its header or an earlier tool).
-                if (steps.isEmpty()) return null
                 val end = (i + 1 until lines.size).firstOrNull { lines[it].startsWith("```") } ?: return null
+                // A log that goes on from the bubble before it opens with the
+                // commands (the header stayed behind): before any step line
+                // only a command as the gateway writes it, one line.
+                if (!named && end != i + 2) return null
                 val cmd = lines.subList(i + 1, end).joinToString(" ")
                 if (cmd.isEmpty()) return null
                 // `💻 terminal` right before the block: the block says what it ran.
-                val last = steps.last()
-                if (last == lines[i - 1] && ' ' !in last.substringAfter(' ').trim()) {
+                val last = steps.lastOrNull()
+                if (last != null && i > 0 && last == lines[i - 1] && ' ' !in last.substringAfter(' ').trim()) {
                     steps.removeAt(steps.size - 1)
                     emoji = last.substringBefore(' ')
                 }
@@ -159,13 +163,21 @@ object Runs {
                 i = end + 1
             } else if (isStep(line)) {
                 steps += line
+                named = true
+                i++
+            } else if (steps.isNotEmpty() && isRepeatMark(line)) {
+                steps[steps.size - 1] = steps.last() + " " + line
                 i++
             } else {
                 return null
             }
         }
-        return steps.ifEmpty { null }
+        return steps.takeIf { named && it.isNotEmpty() }
     }
+
+    /** `(×2)`: the line the gateway puts after a command it ran again. */
+    private fun isRepeatMark(line: String): Boolean =
+        line.startsWith("(×") && line.endsWith(")") && line.length > 3 && line.substring(2, line.length - 1).all { it in '0'..'9' }
 
     /** Whether `s` is one emoji (incl. ZWJ sequences, skin tones, keycaps, flags). */
     fun isEmoji(s: String): Boolean {

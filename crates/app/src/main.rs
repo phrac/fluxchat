@@ -50,6 +50,7 @@ mod view_profile;
 mod view_room_admin;
 mod view_space;
 mod view_thread_pane;
+mod work_fold;
 
 use std::path::PathBuf;
 use std::sync::Arc;
