@@ -1320,12 +1320,14 @@ impl FluxChat {
         // An agent's step log (its progress message, edited a line per tool):
         // the latest step and a count, all of them on demand. A long answer
         // is folded to its first screenful.
+        let mut step_log = false;
         if self.prefs.agents.contains(&msg.sender) {
             let unfolded = self.expanded_agent.contains(&msg.event_id);
             let steps = self.harness_of(&msg.sender).progress_steps
-                .then(|| crate::agents::progress_steps(&msg.body)).flatten();
+                .then(|| crate::agents::progress_step_list(&msg.body)).flatten();
             if let Some(steps) = steps.filter(|s| s.len() > 1) {
-                body_element = self.view_progress_log(msg, &steps, unfolded);
+                step_log = true;
+                body_element = self.view_progress_log(msg, &steps, unfolded, self.work_opened(view_key, msg));
             } else if is_long_answer(&msg.body) {
                 let toggle = button(
                     text(if unfolded { "Show less".to_string() } else { format!("Show full answer ({} lines)", msg.body.lines().count()) })
@@ -1349,7 +1351,8 @@ impl FluxChat {
 
         // Edited marker and local-echo delivery state
         let mut status_bits: Vec<Element<'a, Message>> = Vec::new();
-        if msg.is_edited {
+        // (A step log is edited once per tool: that is how it is written.)
+        if msg.is_edited && !step_log {
             status_bits.push(text("(edited)").font(self.msg_font()).size((fs - 3.0).max(9.0)).color(theme::colors().text_dim).into());
         }
         let status_action = |label: &'static str, msg: Message| -> Element<'a, Message> {

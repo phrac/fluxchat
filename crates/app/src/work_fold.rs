@@ -270,16 +270,36 @@ impl FluxChat {
         if !self.row_shown(is_thread_view, &msgs[at]) || self.visible_rows(key, msgs).iter().any(|m| m.event_id == event_id) {
             return;
         }
-        // The fold is kept under the turn's first agent row.
-        let head = msgs[..=at].iter().rev()
+        if let Some(head) = self.turn_head(key, at).map(str::to_string) {
+            self.work_open.insert(head, true);
+        }
+    }
+
+    /// The row a fold over row `at` of view `key` is kept under: its turn's
+    /// first agent row.
+    fn turn_head(&self, key: &str, at: usize) -> Option<&str> {
+        let msgs = self.messages_by_room.get(key)?;
+        let is_thread_view = key.starts_with("thread::");
+        msgs[..=at].iter().rev()
             .filter(|m| self.row_shown(is_thread_view, m))
             .take_while(|m| !self.is_person_row(m))
             .filter(|m| self.is_agent_row(m))
             .last()
-            .map(|m| m.event_id.clone());
-        if let Some(head) = head {
-            self.work_open.insert(head, true);
+            .map(|m| m.event_id.as_str())
+    }
+
+    /// Whether `msg` is in a fold you opened yourself: that is asking to see
+    /// the work, so its step logs are listed in full, not folded a second
+    /// time to a count. (A fold that is open because the run is still going,
+    /// or because the preference is off, keeps them short.)
+    pub(crate) fn work_opened(&self, view_key: &str, msg: &MessageInfo) -> bool {
+        if !self.work_open.values().any(|open| *open) {
+            return false;
         }
+        self.messages_by_room.get(view_key)
+            .and_then(|msgs| msgs.iter().rposition(|m| m.event_id == msg.event_id))
+            .and_then(|at| self.turn_head(view_key, at))
+            .is_some_and(|head| self.work_open.get(head) == Some(&true))
     }
 
     /// The line a fold is opened and shut with.
@@ -446,11 +466,25 @@ mod tests {
     async fn a_fold_lays_out_shut_and_open() {
         use crate::view::bench::Bench;
         let mut app = app();
-        app.messages_by_room.insert("!r:x".into(), session());
+        let mut session = session();
+        // The second log has commands, as the gateway posts them.
+        session[3].body = "\u{1f4bb} terminal\n```\nmake\n```\n```\nmake test\n```\n(\u{d7}2)\n\u{1f4d6} Reading notes.md".into();
+        app.messages_by_room.insert("!r:x".into(), session);
         let msgs = app.messages_by_room["!r:x"].clone();
+        // Where the row's content ends (the rule beside it is as tall as the window).
+        let bottom = |b: &Bench| b.leaves().iter().filter(|l| l.height < 100.0).map(|l| l.y + l.height).fold(0.0, f32::max);
         let shut = Bench::new(app.view_message("!r:x", &msgs[1], false), (800.0, 600.0)).await.height();
         let _ = app.update(Message::ToggleWork("$s1".into(), true));
         let open = Bench::new(app.view_message("!r:x", &msgs[1], false), (800.0, 600.0)).await.height();
         assert!(shut > 0.0 && open > shut, "the line alone, then the line over the row: {shut} / {open}");
+        // Opened by you, a step log in it lists every step; open only
+        // because the preference is off, it stays a count and its latest.
+        assert!(app.work_opened("!r:x", &msgs[3]) && !app.work_opened("!r:x", &msgs[6]), "this turn's fold only");
+        let listed = bottom(&Bench::new(app.view_message("!r:x", &msgs[3], false), (800.0, 600.0)).await);
+        app.work_open.clear();
+        app.prefs.fold_agent_work = false;
+        assert!(!app.work_opened("!r:x", &msgs[3]));
+        let short = bottom(&Bench::new(app.view_message("!r:x", &msgs[3], false), (800.0, 600.0)).await);
+        assert!(short > 0.0 && listed > short + 20.0, "three steps on three lines, against one: {listed} / {short}");
     }
 }

@@ -343,8 +343,33 @@ fn add_run_pane(w: &mut crate::panes::Window, key: String) {
 /// (the header stayed behind), and a repeated command gets a `(×2)` line of
 /// its own after its block.
 pub fn progress_steps(body: &str) -> Option<Vec<String>> {
+    progress_step_list(body).map(|steps| steps.into_iter().map(|s| s.text).collect())
+}
+
+/// One step of a progress log.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Step {
+    /// `{emoji} {what}`, a repeated command's `(×2)` at the end.
+    pub text: String,
+    /// The gateway posted it as a code block: a command it ran.
+    pub command: bool,
+}
+
+impl Step {
+    /// A command step in its parts: emoji, the command, `(×2)` if repeated.
+    pub(crate) fn command_parts(&self) -> (&str, &str, Option<&str>) {
+        let (emoji, rest) = self.text.split_once(' ').unwrap_or(("", &self.text));
+        match rest.rsplit_once(' ') {
+            Some((cmd, mark)) if is_repeat_mark(mark) => (emoji, cmd, Some(mark)),
+            _ => (emoji, rest, None),
+        }
+    }
+}
+
+/// `progress_steps`, each step with whether it was a command block.
+pub fn progress_step_list(body: &str) -> Option<Vec<Step>> {
     let lines: Vec<&str> = body.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    let mut steps: Vec<String> = Vec::new();
+    let mut steps: Vec<Step> = Vec::new();
     let mut emoji = "\u{1f4bb}".to_string();
     // A step line seen: code with none anywhere is an answer, not a log.
     let mut named = false;
@@ -363,22 +388,24 @@ pub fn progress_steps(body: &str) -> Option<Vec<String>> {
                 return None;
             }
             // `💻 terminal` right before the block: the block says what it ran.
-            let header = i > 0 && steps.last().is_some_and(|s| s == lines[i - 1] && !s.trim_start_matches(|c: char| c != ' ').trim().contains(' '));
+            let header = i > 0 && steps.last().is_some_and(|s| {
+                !s.command && s.text == lines[i - 1] && !s.text.trim_start_matches(|c: char| c != ' ').trim().contains(' ')
+            });
             if header {
-                let head = steps.pop().unwrap_or_default();
+                let head = steps.pop().map(|s| s.text).unwrap_or_default();
                 emoji = head.split_once(' ').map(|(e, _)| e.to_string()).unwrap_or(emoji);
             }
-            steps.push(format!("{emoji} {cmd}"));
+            steps.push(Step { text: format!("{emoji} {cmd}"), command: true });
             i = end + 1;
         } else if is_step(line) {
-            steps.push(line.to_string());
+            steps.push(Step { text: line.to_string(), command: false });
             named = true;
             i += 1;
         } else {
             match steps.last_mut() {
                 Some(last) if is_repeat_mark(line) => {
-                    last.push(' ');
-                    last.push_str(line);
+                    last.text.push(' ');
+                    last.text.push_str(line);
                     i += 1;
                 }
                 _ => return None,
@@ -2349,7 +2376,9 @@ impl FluxChat {
     }
 
     /// An agent's step log: collapsed to "N steps · latest", or every step.
-    pub(crate) fn view_progress_log<'a>(&self, msg: &MessageInfo, steps: &[String], expanded: bool) -> Element<'a, Message> {
+    /// `full`: you opened the fold of the agent's work this log is in
+    /// (work_fold.rs), which is asking to see it: every step, no chip.
+    pub(crate) fn view_progress_log<'a>(&self, msg: &MessageInfo, steps: &[Step], expanded: bool, full: bool) -> Element<'a, Message> {
         let colors = crate::theme::colors();
         let fs = self.msg_font_size;
         let line = |s: &str, color: iced::Color| -> Element<'a, Message> {
@@ -2357,6 +2386,32 @@ impl FluxChat {
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                 .into()
         };
+        // In a list a command reads as one: the code colours, on one line
+        // each (the block the gateway posts it in is four lines tall).
+        let listed = |s: &Step, color: iced::Color| -> Element<'a, Message> {
+            if !s.command {
+                return line(&s.text, color);
+            }
+            let (emoji, cmd, mark) = s.command_parts();
+            let code = container(
+                text(cmd.to_string()).font(self.msg_font()).size(fs - 1.0).color(colors.code_text)
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+            )
+            .padding([0, 5])
+            .style(move |_| container::Style {
+                background: Some(colors.code_bg.into()),
+                border: iced::Border { radius: 3.0.into(), ..Default::default() },
+                ..Default::default()
+            });
+            let mut r = row![line(emoji, color), code].spacing(6);
+            if let Some(mark) = mark {
+                r = r.push(line(mark, colors.text_muted));
+            }
+            r.into()
+        };
+        if full {
+            return iced::widget::column(steps.iter().map(|s| listed(s, colors.text_muted))).spacing(2).width(Fill).into();
+        }
         let toggle = button(
             text(if expanded { "Hide steps".to_string() } else { format!("{} steps", steps.len()) })
                 .font(self.sidebar_font()).size(11).color(colors.accent),
@@ -2372,11 +2427,11 @@ impl FluxChat {
             let mut col = iced::widget::column![].spacing(2);
             let last = steps.len().saturating_sub(1);
             for (i, s) in steps.iter().enumerate() {
-                col = col.push(line(s, if i == last { colors.text_normal } else { colors.text_muted }));
+                col = col.push(listed(s, if i == last { colors.text_normal } else { colors.text_muted }));
             }
             iced::widget::column![col, toggle].spacing(4).width(Fill).into()
         } else {
-            row![toggle, container(line(steps.last().map(String::as_str).unwrap_or(""), colors.text_normal)).width(Fill).clip(true)]
+            row![toggle, container(line(steps.last().map_or("", |s| s.text.as_str()), colors.text_normal)).width(Fill).clip(true)]
                 .spacing(8)
                 .align_y(Alignment::Center)
                 .width(Fill)
@@ -3296,6 +3351,12 @@ mod tests {
         assert_eq!(progress_steps("```\nfn main() {\n    run();\n}\n```\n✅ Fixed"), None, "an answer that opens with code");
         assert_eq!(progress_steps("```\nmake\n```\n```\nmake test\n```"), None, "commands with no step named are code");
         assert_eq!(progress_steps("(×2)"), None);
+        // The list draws a command as code: which steps were blocks, and
+        // their parts.
+        let list = progress_step_list("📖 Reading Makefile\n💻 terminal\n```\nrocm-smi --s...\n```\n(×2)\n```\nmake -j 8\n```").expect("a log");
+        assert_eq!(list.iter().map(|s| s.command).collect::<Vec<_>>(), [false, true, true]);
+        assert_eq!(list[1].command_parts(), ("💻", "rocm-smi --s...", Some("(×2)")));
+        assert_eq!(list[2].command_parts(), ("💻", "make -j 8", None));
     }
 
     #[tokio::test]
