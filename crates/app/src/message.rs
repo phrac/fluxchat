@@ -44,6 +44,10 @@ pub enum Message {
     ClipboardFiles(Vec<std::path::PathBuf>),
     /// Show a failure to the user (in the help/notice line above the input).
     ShowError(String),
+    /// Close the notice above the composer.
+    DismissNotice,
+    /// A join that ran out of time; the server may still finish it (room id).
+    StillJoining(Option<String>),
     /// Open the "leave room?" confirmation for a room.
     AskLeaveRoom(String),
     /// Raw event JSON fetched for "View source": (event_id, json).
@@ -467,7 +471,7 @@ pub enum Message {
     VerificationEnded(String, Option<String>),
 
     // --- Avatars ---
-    AvatarsResolved(Vec<(String, Option<Vec<u8>>)>), // (mxc_uri, image bytes or None if the fetch failed)
+    AvatarsResolved(Vec<(String, AvatarFetch)>), // (mxc_uri, what the fetch got)
 
     // --- Inline images ---
     ImageResolved(String, Vec<u8>), // (mxc_uri, image_bytes)
@@ -786,4 +790,15 @@ pub struct NotificationInfo {
     pub event_id: String,
     /// Seconds since the epoch.
     pub timestamp: u64,
+}
+
+/// What fetching an avatar came to.
+#[derive(Debug, Clone)]
+pub enum AvatarFetch {
+    Got(Vec<u8>),
+    /// The server says there is no such file (404): a user on a server
+    /// that's gone, typically. Not asked for again for a long while.
+    Missing,
+    /// Anything else: asked for again sooner.
+    Failed,
 }

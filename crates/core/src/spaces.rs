@@ -179,9 +179,11 @@ pub async fn join_child(client: &matrix_sdk::Client, room_id: &str, via: &[Strin
         .filter_map(|v| matrix_sdk::ruma::ServerName::parse(v).ok())
         .collect();
     let target: &matrix_sdk::ruma::RoomOrAliasId = (&*rid).into();
-    client.join_room_by_id_or_alias(target, &servers).await
-        .map_err(|e| AppError::Other(format!("Couldn't join: {e}")))?;
-    Ok(())
+    match crate::rooms::join_patiently(client, target, &servers).await {
+        Ok(_) => Ok(()),
+        Err(e @ crate::rooms::JoinError::StillJoining { .. }) => Err(AppError::Other(e.to_string())),
+        Err(crate::rooms::JoinError::Failed(e)) => Err(AppError::Other(format!("Couldn't join: {e}"))),
+    }
 }
 
 /// Joined spaces the current user may add children to.

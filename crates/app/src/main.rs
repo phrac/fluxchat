@@ -93,6 +93,10 @@ fn main() -> iced::Result {
     // ("Marking session to be unwedged"): with the warning that precedes
     // them, they date and explain a message that never became readable.
     let file_filter = format!("{default_filter},matrix_sdk_crypto::session_manager=info");
+    // The SDK logs every failed request as an error: in a big room, each
+    // member avatar on a server that's gone. Kept in the file (a timed-out
+    // join or a 502 from the server is told there), off the terminal.
+    let console_filter = format!("{default_filter},matrix_sdk::http_client=off");
     let filter = |default: &str| tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default));
     {
@@ -103,7 +107,7 @@ fn main() -> iced::Result {
             tracing_subscriber::fmt::layer().with_ansi(false).with_writer(writer).with_filter(filter(&file_filter))
         });
         tracing_subscriber::registry()
-            .with(tracing_subscriber::fmt::layer().with_filter(filter(default_filter)))
+            .with(tracing_subscriber::fmt::layer().with_filter(filter(&console_filter)))
             .with(to_file)
             .init();
     }

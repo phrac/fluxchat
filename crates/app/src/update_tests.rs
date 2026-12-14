@@ -538,3 +538,83 @@ mod selection_tests {
         assert_eq!(app.extract_selection_text().as_deref(), Some("🔥 DEAL"));
     }
 }
+
+/// Joins that outlast their request, notices that go away, avatars that
+/// don't exist.
+#[cfg(test)]
+mod slow_join_tests {
+    use crate::message::{AvatarFetch, Message, SyncEvent};
+    use crate::panes::flow_tests::app;
+
+    fn list(rooms: &[&str], spaces: &[&str]) -> Message {
+        let info = |id: &&str| fluxchat_core::RoomInfo { room_id: id.to_string(), name: id.to_string(), ..Default::default() };
+        Message::SyncEvent(SyncEvent::RoomListUpdate(
+            rooms.iter().map(info).collect(), spaces.iter().map(info).collect(),
+            vec![], vec![], vec![], Default::default(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn a_join_that_outlasts_its_request_opens_the_room_when_sync_lists_it() {
+        let mut app = app();
+        let _ = app.update(list(&["!a:x"], &[]));
+        let _ = app.update(Message::StillJoining(Some("!big:x".into())));
+        assert!(app.help_text.as_deref().is_some_and(|t| t.starts_with("Still joining")), "not \"Join failed\"");
+        // Rebuilds without it change nothing...
+        let _ = app.update(list(&["!a:x"], &[]));
+        assert_eq!(app.pending_join.as_deref(), Some("!big:x"));
+        // ...the one that lists it opens it and ends the wait.
+        let _ = app.update(list(&["!a:x", "!big:x"], &[]));
+        assert_eq!(app.selected_room_id.as_deref(), Some("!big:x"));
+        assert!(app.pending_join.is_none() && app.help_text.is_none());
+        // A later rebuild doesn't pull you back to it.
+        let _ = app.update(Message::SelectRoom("!a:x".into()));
+        let _ = app.update(list(&["!a:x", "!big:x"], &[]));
+        assert_eq!(app.selected_room_id.as_deref(), Some("!a:x"));
+    }
+
+    #[tokio::test]
+    async fn a_slowly_joined_space_is_found_among_the_spaces() {
+        let mut app = app();
+        let _ = app.update(Message::StillJoining(Some("!space:x".into())));
+        let _ = app.update(list(&[], &["!space:x"]));
+        assert!(app.pending_join.is_none());
+        assert!(app.selected_room_id.is_none(), "a space isn't opened as a chat");
+    }
+
+    #[test]
+    fn an_error_notice_clears_itself_and_can_be_dismissed() {
+        let mut app = app();
+        let _ = app.update(Message::ShowError("Join failed: nope".into()));
+        let shown = app.error_notice.as_ref().unwrap().1;
+        app.expire_error_notice(shown + std::time::Duration::from_secs(5));
+        assert!(app.help_text.is_some(), "still there after 5 s");
+        app.expire_error_notice(shown + super::ERROR_NOTICE_FOR);
+        assert!(app.help_text.is_none());
+        // A notice that replaced the error isn't taken with it.
+        let _ = app.update(Message::ShowError("Join failed: nope".into()));
+        let shown = app.error_notice.as_ref().unwrap().1;
+        app.help_text = Some("/help output".into());
+        app.expire_error_notice(shown + super::ERROR_NOTICE_FOR);
+        assert_eq!(app.help_text.as_deref(), Some("/help output"));
+        // The close button.
+        let _ = app.update(Message::DismissNotice);
+        assert!(app.help_text.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_missing_avatar_waits_far_longer_than_a_failed_one() {
+        let mut app = app();
+        let _ = app.update(Message::AvatarsResolved(vec![
+            ("mxc://gone/a".into(), AvatarFetch::Missing),
+            ("mxc://flaky/b".into(), AvatarFetch::Failed),
+        ]));
+        let now = std::time::Instant::now();
+        let after = |mxc: &str| app.avatar_failed[mxc].duration_since(now);
+        assert!(after("mxc://gone/a") > std::time::Duration::from_secs(3600 * 23));
+        assert!(after("mxc://flaky/b") <= super::AVATAR_RETRY_AFTER);
+        // Neither is asked for again now.
+        let _ = app.resolve_avatars(vec!["mxc://gone/a".into(), "mxc://flaky/b".into()]);
+        assert!(app.avatar_pending.is_empty());
+    }
+}

@@ -313,12 +313,18 @@ impl FluxChat {
         if let Some(ref help) = self.help_text {
             bars.push(
                 container(
-                    text(help.as_str())
-                        .font(self.msg_font())
-                        .size(14)
-                        .color(theme::colors().text_muted),
+                    row![
+                        text(help.as_str())
+                            .font(self.msg_font())
+                            .size(14)
+                            .color(theme::colors().text_muted)
+                            .width(Fill),
+                        crate::ui::icon_only(SVG_CLOSE, "Dismiss (Esc)", crate::ui::Tone::Ghost, Some(Message::DismissNotice)),
+                    ]
+                    .spacing(8)
+                    .align_y(iced::Alignment::Center),
                 )
-                .padding([4, 12])
+                .padding(iced::Padding { top: 2.0, right: 6.0, bottom: 2.0, left: 12.0 })
                 .width(Fill)
                 .style(|_: &Theme| container::Style {
                     background: Some(theme::colors().bg_dark.into()),

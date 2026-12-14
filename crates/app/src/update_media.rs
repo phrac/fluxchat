@@ -45,7 +45,7 @@ impl FluxChat {
             if self.avatar_cache.contains_key(&mxc) || self.avatar_pending.contains(&mxc) {
                 continue;
             }
-            if self.avatar_failed.get(&mxc).is_some_and(|t| t.elapsed() < AVATAR_RETRY_AFTER) {
+            if self.avatar_failed.get(&mxc).is_some_and(|retry_at| std::time::Instant::now() < *retry_at) {
                 continue;
             }
             self.avatar_pending.insert(mxc.clone());
@@ -64,7 +64,7 @@ impl FluxChat {
 
                 let client = match core.get_client().await {
                     Ok(c) => c,
-                    Err(_) => return uncached.into_iter().map(|mxc| (mxc, None)).collect(),
+                    Err(_) => return uncached.into_iter().map(|mxc| (mxc, crate::message::AvatarFetch::Failed)).collect(),
                 };
                 futures_util::stream::iter(uncached)
                     .map(|mxc| {
@@ -78,12 +78,21 @@ impl FluxChat {
                                     matrix_sdk::ruma::UInt::new(40).unwrap(),
                                 )),
                             };
-                            // Try thumbnail first, fall back to full file
+                            use crate::message::AvatarFetch;
+                            let missing = |e: &matrix_sdk::Error| e.as_client_api_error()
+                                .is_some_and(|e| e.status_code.as_u16() == 404);
+                            // Try the thumbnail first, then the full file —
+                            // unless the server says the file doesn't exist.
                             let data = match client.media().get_media_content(&thumb, true).await {
-                                Ok(d) => Some(d),
+                                Ok(d) => AvatarFetch::Got(d),
+                                Err(e) if missing(&e) => AvatarFetch::Missing,
                                 Err(_) => {
                                     let full = MediaRequestParameters { source, format: MediaFormat::File };
-                                    client.media().get_media_content(&full, true).await.ok()
+                                    match client.media().get_media_content(&full, true).await {
+                                        Ok(d) => AvatarFetch::Got(d),
+                                        Err(e) if missing(&e) => AvatarFetch::Missing,
+                                        Err(_) => AvatarFetch::Failed,
+                                    }
                                 }
                             };
                             (mxc, data)

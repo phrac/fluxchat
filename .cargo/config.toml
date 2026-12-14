@@ -3,6 +3,11 @@
 # from the static library, causing runtime crashes.
 [env]
 PKG_CONFIG_PATH = { value = "/opt/homebrew/lib/pkgconfig", force = false }
+# Test threads get 2 MB by default. A debug build's `update` is one huge
+# match with a frame to match, and flow tests where `update` calls itself a
+# few deep (panes::flow_tests::close_view_…) overflowed that. The app runs
+# `update` on its own 16 MB stacks (BigStackExecutor); this is for tests.
+RUST_MIN_STACK = { value = "16777216", force = false }
 
 # The runner signs `cargo run` builds like the app bundle (see
 # scripts/macos-run.sh), so they can read the Keychain without a prompt.

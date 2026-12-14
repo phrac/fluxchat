@@ -375,6 +375,12 @@ pub struct FluxChat {
     pub gif_query: String,
     pub gif_searched: bool, // true after a search has completed
     pub help_text: Option<String>,
+    /// The error `help_text` shows and when (`ShowError`): it clears itself
+    /// after `ERROR_NOTICE_FOR`, a command's output stays until dismissed.
+    pub error_notice: Option<(String, std::time::Instant)>,
+    /// A room whose join outlasted its request (`StillJoining`): opened when
+    /// sync lists it.
+    pub pending_join: Option<String>,
     pub modal: Option<Modal>,
 
     /// Agent run states worked out from the loaded timelines (agents.rs).
@@ -526,7 +532,8 @@ pub struct FluxChat {
     pub room_avatar_status: Option<String>,
     /// Avatar MXC URIs with a fetch in flight.
     pub avatar_pending: std::collections::HashSet<String>,
-    /// Avatar MXC URIs whose last fetch failed, and when.
+    /// Avatar MXC URIs whose last fetch failed, and when to ask again
+    /// (`AVATAR_RETRY_AFTER`, or `AVATAR_MISSING_RETRY_AFTER` for a 404).
     pub avatar_failed: HashMap<String, std::time::Instant>,
 
     // Inline image cache — maps MXC URI to image handle (full size for message images)
@@ -890,6 +897,8 @@ impl FluxChat {
             gif_query: String::new(),
             gif_searched: false,
             help_text: None,
+            error_notice: None,
+            pending_join: None,
             modal: None,
             run_history: Vec::new(),
             runs_query: String::new(),

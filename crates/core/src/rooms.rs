@@ -376,21 +376,64 @@ pub async fn get_space_rooms(client: &matrix_sdk::Client, space_id: &str) -> Res
     Ok(rooms)
 }
 
-/// Join a room by ID or alias.
-pub async fn join_room(client: &matrix_sdk::Client, room_id_or_alias: &str) -> Result<RoomInfo, AppError> {
-    join_room_via(client, room_id_or_alias, &[]).await
+/// How long a join may take. Joining a room on another server makes our
+/// server fetch and check the room's state from there, which takes minutes
+/// for a big room; with the SDK's 30 s for any request the app reported a
+/// failure while the server went on and joined.
+pub const JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Why a join didn't end in a room.
+#[derive(Debug, thiserror::Error)]
+pub enum JoinError {
+    /// The request ran out of time. The server may still finish the join:
+    /// the room then turns up through sync (`room_id`, when it was known).
+    #[error("Still joining: your server is taking a while. The room opens when it's done.")]
+    StillJoining { room_id: Option<String> },
+    #[error(transparent)]
+    Failed(#[from] AppError),
 }
 
 /// Join through the given servers (from a link's `via=`): needed to join a
 /// room on another server by its ID.
-pub async fn join_room_via(client: &matrix_sdk::Client, room_id_or_alias: &str, via: &[String]) -> Result<RoomInfo, AppError> {
+pub async fn join_room_via(client: &matrix_sdk::Client, room_id_or_alias: &str, via: &[String]) -> Result<RoomInfo, JoinError> {
     let room_or_alias = <&RoomOrAliasId>::try_from(room_id_or_alias)
         .map_err(|_| AppError::Other("Invalid room ID or alias".into()))?;
     let servers: Vec<matrix_sdk::ruma::OwnedServerName> = via.iter()
         .filter_map(|s| matrix_sdk::ruma::ServerName::parse(s).ok())
         .collect();
-    let room = client.join_room_by_id_or_alias(room_or_alias, &servers).await?;
+    let room = join_patiently(client, room_or_alias, &servers).await?;
     Ok(room_to_info(&room, None).await)
+}
+
+/// The SDK's join, given `JOIN_TIMEOUT` to finish.
+pub async fn join_patiently(
+    client: &matrix_sdk::Client,
+    room_or_alias: &RoomOrAliasId,
+    servers: &[matrix_sdk::ruma::OwnedServerName],
+) -> Result<matrix_sdk::Room, JoinError> {
+    use matrix_sdk::ruma::api::client::membership::join_room_by_id_or_alias;
+    // Known up front, so a join that outlasts its request is still
+    // recognised when sync lists the room.
+    let room_id = match <&matrix_sdk::ruma::RoomId>::try_from(room_or_alias) {
+        Ok(id) => id.to_string(),
+        Err(alias) => client.resolve_room_alias(alias).await
+            .map_err(|e| AppError::Other(format!("Couldn't find {alias}: {e}")))?
+            .room_id.to_string(),
+    };
+    let mut request = join_room_by_id_or_alias::v3::Request::new(room_or_alias.to_owned());
+    request.via = servers.to_vec();
+    let config = matrix_sdk::config::RequestConfig::new().timeout(JOIN_TIMEOUT).disable_retry();
+    match client.send(request).with_request_config(config).await {
+        Ok(_) => {}
+        Err(matrix_sdk::HttpError::Reqwest(e)) if e.is_timeout() => {
+            return Err(JoinError::StillJoining { room_id: Some(room_id) });
+        }
+        Err(e) => return Err(AppError::Matrix(e.to_string()).into()),
+    }
+    // Our server is in the room now, so this returns at once. It is the
+    // SDK's own join for what it does after one: the room in the local
+    // store, the DM mark of a DM invite, an encrypted history bundle.
+    Ok(client.join_room_by_id_or_alias(room_or_alias, servers).await.map_err(AppError::from)?)
 }
 
 /// Resolve a room alias to its room ID and the servers that know it.

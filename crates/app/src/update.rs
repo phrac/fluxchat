@@ -63,6 +63,11 @@ const PAGINATE_SETTLE: std::time::Duration = std::time::Duration::from_millis(25
 const MEDIA_DB_CACHE_BYTES: u64 = 300 * 1024 * 1024;
 /// How long to wait before retrying an avatar that failed to download.
 const AVATAR_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(600);
+/// An avatar the server says doesn't exist (404: often a user on a server
+/// that is gone) is asked for again only after this. Big rooms have many.
+pub(crate) const AVATAR_MISSING_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+/// How long an error stays above the composer (`ShowError`).
+const ERROR_NOTICE_FOR: std::time::Duration = std::time::Duration::from_secs(30);
 /// Parallel avatar downloads per batch.
 const AVATAR_FETCH_CONCURRENCY: usize = 8;
 /// Inline image / video downloads in flight at once, across all views. Opening
@@ -289,6 +294,15 @@ pub(crate) fn show_actionable_notification(
     tx: crate::state::TimelineUpdateTx,
     room: String,
 ) {
+    // Tests never post to the real desktop: a notification with an action
+    // holds its thread until it is clicked or closed, and the test runtime
+    // waits for that thread (a test hung until the popup was dismissed).
+    #[cfg(test)]
+    {
+        let _ = (summary, body, sound, actions, tx, room);
+        return;
+    }
+    #[cfg_attr(test, allow(unreachable_code))]
     tokio::task::spawn_blocking(move || {
         #[cfg(all(unix, not(target_os = "macos")))]
         {
@@ -361,6 +375,15 @@ pub(crate) fn show_notification(
     sound: bool,
     on_click: Option<(crate::state::TimelineUpdateTx, String)>,
 ) {
+    // Tests never post to the real desktop: a notification with an action
+    // holds its thread until it is clicked or closed, and the test runtime
+    // waits for that thread (a test hung until the popup was dismissed).
+    #[cfg(test)]
+    {
+        let _ = (summary, body, sound, on_click);
+        return;
+    }
+    #[cfg_attr(test, allow(unreachable_code))]
     tokio::task::spawn_blocking(move || {
         let mut notification = notify_rust::Notification::new();
         notification.summary(&summary).body(&body).timeout(5000);
@@ -795,6 +818,8 @@ impl FluxChat {
                 self.settings_banner_handle = None;
                 self.settings_banner_dimensions = None;
                 self.help_text = None;
+                self.error_notice = None;
+                self.pending_join = None;
                 self.context_menu = None;
                 self.quick_switcher_open = false;
                 self.pending_export = None;
@@ -976,6 +1001,8 @@ impl FluxChat {
                     self.spaces = spaces;
                     self.space_tree = space_tree;
                     self.space_descendants = space_descendants;
+                    // A join that outlasted its request, now done.
+                    let joined = self.joined_pending_room();
 
                     // Detect new invites and notify. New to the server's
                     // list, not to `invited_rooms`: answering an invite takes
@@ -1013,7 +1040,12 @@ impl FluxChat {
                     }
                     self.invited_rooms = invited;
                     self.knocked_rooms = knocked;
-                    return Task::batch([close_tabs, self.resolve_avatars(mxc_uris)]);
+                    let open_joined = match joined {
+                        Some((room_id, true)) => self.update(Message::SelectSpace(Some(room_id))),
+                        Some((room_id, false)) => self.update(Message::SelectRoom(room_id)),
+                        None => Task::none(),
+                    };
+                    return Task::batch([close_tabs, self.resolve_avatars(mxc_uris), open_joined]);
                 }
                 SyncEvent::MessagesUpdated(room_id, new_messages) => {
                     tracing::debug!(
@@ -3081,17 +3113,19 @@ impl FluxChat {
                 let core = self.core.clone();
                 return Task::perform(
                     async move {
-                        let client = core.get_client().await.map_err(|e| e.to_string())?;
-                        let result = fluxchat_core::rooms::join_room_via(&client, &room_or_alias, &via).await
-                            .map_err(|e| e.to_string())?;
+                        use fluxchat_core::rooms::JoinError;
+                        let client = core.get_client().await
+                            .map_err(|e| JoinError::Failed(fluxchat_core::error::AppError::Other(e.to_string())))?;
+                        let result = fluxchat_core::rooms::join_room_via(&client, &room_or_alias, &via).await?;
                         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                        Ok::<_, String>(result)
+                        Ok(result)
                     },
                     |result| match result {
                         // A space is picked in the spaces bar, never opened as a chat.
                         Ok(room) if room.is_space => Message::SelectSpace(Some(room.room_id)),
                         Ok(room) => Message::SelectRoom(room.room_id),
-                        Err(e) => Message::ShowError(format!("Join failed: {e}")),
+                        Err(fluxchat_core::rooms::JoinError::StillJoining { room_id }) => Message::StillJoining(room_id),
+                        Err(fluxchat_core::rooms::JoinError::Failed(e)) => Message::ShowError(format!("Join failed: {e}")),
                     },
                 ).chain(Task::done(Message::RefreshRoomList));
             }
@@ -3171,7 +3205,18 @@ impl FluxChat {
             }
             Message::ShowError(message) => {
                 tracing::warn!("{message}");
+                self.error_notice = Some((message.clone(), std::time::Instant::now()));
                 self.help_text = Some(message);
+            }
+            Message::DismissNotice => {
+                self.help_text = None;
+                self.error_notice = None;
+            }
+            Message::StillJoining(room_id) => {
+                tracing::info!("join of {room_id:?} outlasted its request; waiting for sync to list it");
+                self.pending_join = room_id;
+                self.help_text = Some("Still joining: your server is taking a while. The room opens when it's done.".into());
+                self.error_notice = None;
             }
             Message::AskLeaveRoom(room_id) => {
                 let name = self.rooms.iter().chain(self.spaces.iter())
@@ -3758,14 +3803,18 @@ impl FluxChat {
             Message::AvatarsResolved(entries) => {
                 for (mxc, data) in entries {
                     self.avatar_pending.remove(&mxc);
+                    let now = std::time::Instant::now();
                     match data {
-                        Some(data) => {
+                        crate::message::AvatarFetch::Got(data) => {
                             self.avatar_failed.remove(&mxc);
                             let handle = iced::widget::image::Handle::from_bytes(data);
                             self.avatar_cache.insert(mxc, handle);
                         }
-                        None => {
-                            self.avatar_failed.insert(mxc, std::time::Instant::now());
+                        crate::message::AvatarFetch::Missing => {
+                            self.avatar_failed.insert(mxc, now + AVATAR_MISSING_RETRY_AFTER);
+                        }
+                        crate::message::AvatarFetch::Failed => {
+                            self.avatar_failed.insert(mxc, now + AVATAR_RETRY_AFTER);
                         }
                     }
                 }
@@ -5666,6 +5715,7 @@ impl FluxChat {
             }
             Message::Tick => {
                 self.flush_layout();
+                self.expire_error_notice(std::time::Instant::now());
                 self.sweep_stalled_runs();
                 self.flush_run_texts();
                 let fetch_texts = self.fetch_run_texts();
@@ -6146,6 +6196,37 @@ impl FluxChat {
         );
         let snap = iced::widget::operation::snap_to_end(crate::view::messages_scrollable_id());
         Task::batch([send, iced::widget::operation::focus(crate::view::input_id()), snap])
+    }
+
+    /// An error notice goes once it has been read (`ERROR_NOTICE_FOR`); a
+    /// notice that took its place since is left alone.
+    pub(crate) fn expire_error_notice(&mut self, now: std::time::Instant) {
+        let Some((text, at)) = &self.error_notice else { return };
+        if now.duration_since(*at) < ERROR_NOTICE_FOR {
+            return;
+        }
+        if self.help_text.as_ref() == Some(text) {
+            self.help_text = None;
+        }
+        self.error_notice = None;
+    }
+
+    /// The room a slow join was waiting for, once sync lists it (and whether
+    /// it is a space): taken, with the "still joining" notice.
+    fn joined_pending_room(&mut self) -> Option<(String, bool)> {
+        let waiting = self.pending_join.as_deref()?;
+        let is_space = if self.rooms.iter().any(|r| r.room_id == waiting) {
+            false
+        } else if self.spaces.iter().any(|r| r.room_id == waiting) {
+            true
+        } else {
+            return None;
+        };
+        let room_id = self.pending_join.take()?;
+        if self.help_text.as_deref().is_some_and(|t| t.starts_with("Still joining")) {
+            self.help_text = None;
+        }
+        Some((room_id, is_space))
     }
 
     /// Put rooms we just added to a space in it, until the room list (built
