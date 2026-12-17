@@ -169,11 +169,42 @@ pub async fn mark_as_read(
     } else {
         &[read, ReceiptType::FullyRead]
     };
+    let threaded = parse_thread_key(key).is_some();
     for receipt_type in receipts.iter().cloned() {
-        timeline.mark_as_read(receipt_type).await
-            .map_err(|e| crate::error::AppError::Other(format!("Failed to send receipt: {e}")))?;
+        let sent = if threaded {
+            // Not the SDK's `mark_as_read`: it puts the receipt on the
+            // thread's newest event of any kind, and a deletion of a reply
+            // is filed under the thread too. The server only takes a thread
+            // receipt on the thread's own messages ("event_id is not related
+            // to the given thread_id"), so every read of that thread was a
+            // 400 until someone replied again.
+            let items = timeline.items().await;
+            let target = thread_receipt_event(
+                items.iter().filter_map(|item| item.as_event())
+                    .map(|event| (event.event_id(), event.content().is_redacted())),
+            );
+            match target {
+                Some(event_id) => timeline.send_single_receipt(receipt_type, event_id).await,
+                None => Ok(false),
+            }
+        } else {
+            timeline.mark_as_read(receipt_type).await
+        };
+        sent.map_err(|e| crate::error::AppError::Other(format!("Failed to send receipt: {e}")))?;
     }
     Ok(())
+}
+
+/// Where a thread view's read receipt goes: its newest message the server
+/// counts as part of the thread, from `(event id, redacted)` oldest first.
+/// Local echoes have no id yet, and a deleted reply has lost its thread
+/// relation on the server (deletion strips it), so neither will do.
+fn thread_receipt_event<'a>(
+    events: impl DoubleEndedIterator<Item = (Option<&'a matrix_sdk::ruma::EventId>, bool)>,
+) -> Option<matrix_sdk::ruma::OwnedEventId> {
+    events.rev()
+        .find(|(id, redacted)| id.is_some() && !redacted)
+        .and_then(|(id, _)| id.map(ToOwned::to_owned))
 }
 
 /// Send a text message (or `/me` emote) into a view through its Timeline, so
@@ -1100,6 +1131,21 @@ fn convert_event(ev: &EventTimelineItem) -> Option<MessageInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_thread_receipt_skips_deleted_replies_and_unsent_ones() {
+        use matrix_sdk::ruma::{event_id, EventId};
+        let (root, reply, deleted) = (event_id!("$root"), event_id!("$reply"), event_id!("$deleted"));
+        let target = |events: &[(Option<&EventId>, bool)]| super::thread_receipt_event(events.iter().copied());
+        assert_eq!(target(&[(Some(root), false), (Some(reply), false)]).as_deref(), Some(reply));
+        // The newest reply was deleted, and one of ours is still sending.
+        assert_eq!(
+            target(&[(Some(root), false), (Some(reply), false), (Some(deleted), true), (None, false)]).as_deref(),
+            Some(reply),
+        );
+        assert_eq!(target(&[(Some(root), false), (Some(deleted), true)]).as_deref(), Some(root));
+        assert_eq!(target(&[]), None);
+    }
 
     #[test]
     fn thread_keys_round_trip() {
