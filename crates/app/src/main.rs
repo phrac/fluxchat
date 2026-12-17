@@ -51,6 +51,7 @@ mod view_room_admin;
 mod view_space;
 mod view_thread_pane;
 mod work_fold;
+mod zoomable;
 
 use std::path::PathBuf;
 use std::sync::Arc;

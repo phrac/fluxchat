@@ -7,6 +7,13 @@ use crate::state::FluxChat;
 use crate::theme;
 use crate::view::{gif_search_id, input_id, thin_scrollbar};
 
+/// Past this the list of pending files scrolls.
+const PENDING_UPLOADS_MAX_HEIGHT: f32 = 160.0;
+/// The attachment card's buttons are fixed: `ui::btn` fills a row (its
+/// label is Fill) and took the space the hint beside it needed.
+const SEND_BUTTON_WIDTH: f32 = 80.0;
+const REMOVE_ALL_WIDTH: f32 = 116.0;
+
 /// Height of the typing row (kept while nobody types: no layout jump).
 const TYPING_ROW_HEIGHT: f32 = 18.0;
 
@@ -257,56 +264,10 @@ impl FluxChat {
 
         // Emoji picker is rendered as an overlay on the message area (see view.rs)
 
-        // Pending attachment: sent with the composer text as its caption.
-        if let Some((ref filename, ref mime, ref data)) = self.upload_pending {
-            use crate::ui::{self, Tone};
-            let is_image = mime.starts_with("image/");
-            let size = data.len() as f64;
-            let size_label = if size >= 1_048_576.0 {
-                format!("{:.1} MB", size / 1_048_576.0)
-            } else {
-                format!("{:.0} KB", (size / 1024.0).max(1.0))
-            };
-            let hint = if self.input_text.trim().is_empty() {
-                "Type a caption, or press Enter to send the file"
-            } else {
-                "Enter sends it with your message as the caption"
-            };
-            bars.push(
-                container(
-                    container(
-                        row![
-                            container(ui::icon(if is_image { SVG_IMAGE } else { SVG_FILE }, 18.0, theme::colors().accent))
-                                .width(36).height(36).center_x(36).center_y(36)
-                                .style(|_: &Theme| container::Style {
-                                    background: Some(theme::with_alpha(theme::colors().accent, 0.14).into()),
-                                    border: iced::Border { radius: 8.0.into(), ..Default::default() },
-                                    ..Default::default()
-                                }),
-                            column![
-                                text(filename.as_str()).font(self.msg_font()).size(13).color(theme::colors().text_bright)
-                                    .wrapping(iced::widget::text::Wrapping::None),
-                                text(format!("{size_label}  \u{00b7}  {hint}")).font(self.msg_font()).size(11)
-                                    .color(theme::colors().text_dim)
-                                    .wrapping(iced::widget::text::Wrapping::None),
-                            ].spacing(2).width(Fill).clip(true),
-                            ui::btn("Send", Tone::Primary, Some(Message::UploadFile)),
-                            ui::icon_only(SVG_CLOSE, "Remove attachment", Tone::Ghost, Some(Message::CancelUpload)),
-                        ]
-                        .spacing(12)
-                        .align_y(iced::Alignment::Center),
-                    )
-                    .padding([8, 10])
-                    .width(Fill)
-                    .style(|_: &Theme| container::Style {
-                        background: Some(theme::colors().bg_dark.into()),
-                        border: iced::Border { color: theme::with_alpha(theme::colors().accent, 0.5), width: 1.0, radius: 10.0.into() },
-                        ..Default::default()
-                    }),
-                )
-                .padding(iced::Padding { top: 6.0, right: 14.0, bottom: 0.0, left: 14.0 })
-                .into(),
-            );
+        // Pending attachments: sent in order, the composer text as the
+        // first one's caption.
+        if !self.upload_pending.is_empty() {
+            bars.push(self.view_pending_uploads());
         }
 
         // Help text (command feedback)
@@ -889,6 +850,116 @@ impl FluxChat {
         );
 
         elements
+    }
+
+    /// The card above the composer listing the files waiting to be sent.
+    /// One file: its name, size and Send / remove. Several: a row each (with
+    /// its own remove), then a line saying how they go, Send and Remove all.
+    fn view_pending_uploads(&self) -> Element<'_, Message> {
+        use crate::ui::{self, Tone};
+        let size_label = |len: usize| {
+            let size = len as f64;
+            if size >= 1_048_576.0 {
+                format!("{:.1} MB", size / 1_048_576.0)
+            } else {
+                format!("{:.0} KB", (size / 1024.0).max(1.0))
+            }
+        };
+        let file_icon = |mime: &str, box_size: f32, icon_size: f32| {
+            container(ui::icon(
+                if mime.starts_with("image/") { SVG_IMAGE } else { SVG_FILE },
+                icon_size,
+                theme::colors().accent,
+            ))
+            .width(box_size).height(box_size).center_x(box_size).center_y(box_size)
+            .style(|_: &Theme| container::Style {
+                background: Some(theme::with_alpha(theme::colors().accent, 0.14).into()),
+                border: iced::Border { radius: 6.0.into(), ..Default::default() },
+                ..Default::default()
+            })
+        };
+        let empty_box = self.input_text.trim().is_empty();
+        let content: Element<'_, Message> = if let [(filename, mime, data)] = self.upload_pending.as_slice() {
+            let hint = if empty_box {
+                "Type a caption, or press Enter to send the file"
+            } else {
+                "Enter sends it with your message as the caption"
+            };
+            row![
+                file_icon(mime, 36.0, 18.0),
+                column![
+                    text(filename.as_str()).font(self.msg_font()).size(13).color(theme::colors().text_bright)
+                        .wrapping(iced::widget::text::Wrapping::None),
+                    text(format!("{}  \u{00b7}  {hint}", size_label(data.len()))).font(self.msg_font()).size(11)
+                        .color(theme::colors().text_dim)
+                        .wrapping(iced::widget::text::Wrapping::None),
+                ].spacing(2).width(Fill).clip(true),
+                ui::btn("Send", Tone::Primary, Some(Message::UploadFile)).width(SEND_BUTTON_WIDTH),
+                ui::icon_only(SVG_CLOSE, "Remove attachment", Tone::Ghost, Some(Message::CancelUpload)),
+            ]
+            .spacing(12)
+            .align_y(iced::Alignment::Center)
+            .into()
+        } else {
+            let count = self.upload_pending.len();
+            let mut list = column![].spacing(2);
+            for (i, (filename, mime, data)) in self.upload_pending.iter().enumerate() {
+                list = list.push(
+                    row![
+                        file_icon(mime, 24.0, 13.0),
+                        text(filename.as_str()).font(self.msg_font()).size(13).color(theme::colors().text_bright)
+                            .wrapping(iced::widget::text::Wrapping::None)
+                            .width(Fill),
+                        text(size_label(data.len())).font(self.msg_font()).size(11).color(theme::colors().text_dim),
+                        ui::icon_only(SVG_CLOSE, "Remove this file", Tone::Ghost, Some(Message::RemoveUpload(i))),
+                    ]
+                    .spacing(10)
+                    .align_y(iced::Alignment::Center),
+                );
+            }
+            let hint = if empty_box {
+                format!("{count} files, one message each  \u{00b7}  a caption goes with the first")
+            } else {
+                format!("{count} files, one message each  \u{00b7}  your text goes with the first")
+            };
+            column![
+                container(
+                    scrollable(list)
+                        .direction(iced::widget::scrollable::Direction::Vertical(
+                            iced::widget::scrollable::Scrollbar::new().width(4).scroller_width(4),
+                        ))
+                        .style(thin_scrollbar),
+                )
+                .max_height(PENDING_UPLOADS_MAX_HEIGHT),
+                row![
+                    container(
+                        text(hint).font(self.msg_font()).size(11).color(theme::colors().text_dim)
+                            .wrapping(iced::widget::text::Wrapping::None),
+                    )
+                    .width(Fill)
+                    .clip(true),
+                    ui::btn("Send", Tone::Primary, Some(Message::UploadFile)).width(SEND_BUTTON_WIDTH),
+                    ui::btn("Remove all", Tone::Ghost, Some(Message::CancelUpload)).width(REMOVE_ALL_WIDTH),
+                ]
+                .spacing(12)
+                .align_y(iced::Alignment::Center),
+            ]
+            .spacing(8)
+            .into()
+        };
+        container(
+            container(content)
+                .padding([8, 10])
+                .width(Fill)
+                .clip(true)
+                .style(|_: &Theme| container::Style {
+                    background: Some(theme::colors().bg_dark.into()),
+                    border: iced::Border { color: theme::with_alpha(theme::colors().accent, 0.5), width: 1.0, radius: 10.0.into() },
+                    ..Default::default()
+                }),
+        )
+        .padding(iced::Padding { top: 6.0, right: 14.0, bottom: 0.0, left: 14.0 })
+        .into()
     }
 }
 

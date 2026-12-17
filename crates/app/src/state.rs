@@ -298,7 +298,10 @@ pub struct FluxChat {
     // Message actions
     pub reply_to: Option<(String, String, String)>,  // (event_id, sender_name, body)
     pub edit_event: Option<(String, String)>,         // (event_id, original_body)
-    pub upload_pending: Option<(String, String, Vec<u8>)>, // (filename, mime, data)
+    /// Files waiting in the composer, in the order they were added:
+    /// (filename, mime, data). Sent one message each, the composer text as
+    /// the first one's caption.
+    pub upload_pending: Vec<(String, String, Vec<u8>)>,
 
     // UI panels
     pub show_member_list: bool,
@@ -407,6 +410,10 @@ pub struct FluxChat {
     pub threads_active_only: bool,
     /// Agent step logs and long answers shown in full (event IDs; folded by default).
     pub expanded_agent: HashSet<String>,
+    /// How the lightbox shows its picture: the image it is for, and its
+    /// zoom. Anything else on screen (another image, no lightbox) is fitted;
+    /// `settle_lightbox_zoom` forgets it then.
+    pub lightbox_zoom: Option<(String, crate::zoomable::Zoom)>,
     /// Folds of an agent's work you opened or shut yourself (work_fold.rs):
     /// the fold's first work row → open. Anything else is as the preference
     /// has it.
@@ -836,7 +843,7 @@ impl FluxChat {
             typing_by_room: HashMap::new(),
             reply_to: None,
             edit_event: None,
-            upload_pending: None,
+            upload_pending: Vec::new(),
             show_member_list: true,
             search_open: false,
             pins_open: false,
@@ -911,6 +918,7 @@ impl FluxChat {
             agent_list_loaded: false,
             threads_active_only: false,
             expanded_agent: HashSet::new(),
+            lightbox_zoom: None,
             work_open: HashMap::new(),
             work_steps_memo: Default::default(),
             agent_runs: Default::default(),

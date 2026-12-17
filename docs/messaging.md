@@ -52,10 +52,11 @@ Hover a message and click the smiley to pick a reaction, or click an existing re
 
 ## Files, images and captions
 
-- Attach with the **+** button, drag and drop a file, paste (**Ctrl/⌘+V**, or **Shift+Insert**) an image or a file you copied in your file manager, or `/attach`. Dragging files in doesn't work on Linux under Wayland yet; copy and paste them instead (see [Troubleshooting](troubleshooting.md#cant-drop-files-in-on-wayland)).
+- Attach with the **+** button (pick several at once with Shift or Ctrl/⌘), drag and drop files, paste (**Ctrl/⌘+V**, or **Shift+Insert**) an image or a file you copied in your file manager, or `/attach`. Dragging files in doesn't work on Linux under Wayland yet; copy and paste them instead (see [Troubleshooting](troubleshooting.md#cant-drop-files-in-on-wayland)).
 - Videos (`.mp4`, `.webm`, `.mov`, `.mkv`, `.m4v`, `.ogv`, `.avi`) and audio (`.mp3`, `.ogg`, `.wav`, `.m4a`, `.flac`, `.oga`, `.opus`) are sent as video and audio messages, so they play in place; anything else is a file card.
 - The file appears as a card above the message box. Anything you type is sent **with** the file as its caption: one message, not two. Press **Enter** (or **Send**) to send. With an empty box, just the file is sent.
-- Images get a thumbnail. Click an image to view it large, where you can **Copy** or **Save** it. Click the image again or press **Esc** to close. GIFs animate there even with *Autoplay GIFs* off. Very large animations (over 128 MB once decoded) show as a still image.
+- You can attach up to 10 files at a time: each one you add joins the list on the card, where **×** takes one out and **Remove all** clears it. They go out in that order, one message each (Matrix has no message holding several files), and what you typed is the caption of the first. An agent may start working on the first before the rest arrive and take those as a follow-up (Hermes does), so put the question in the caption.
+- Images get a thumbnail. Click an image to view it large, where you can **Copy** or **Save** it. Scroll over it (mouse wheel or two fingers) to zoom in on the spot under the pointer, up to eight times its fitted size, or use the **−** / **+** buttons or the **-** / **+** keys; drag a zoomed image to move it. A click steps back: on a zoomed image it fits it to the window again (so does **0**, or the size shown between the buttons), on a fitted one it closes it, as does **Esc**. GIFs animate there even with *Autoplay GIFs* off. Very large animations (over 128 MB once decoded) show as a still image.
 - Files show as download cards; PDFs show their first page on the card. Videos play inline.
 - Files over your server's upload limit are rejected with a message before uploading.
 
@@ -74,7 +75,7 @@ The grid button in the room header (or **Ctrl/⌘+Shift+G**, `/gallery`, or *Gal
 
 - It opens with what's already loaded, then fetches older history as you scroll, back to the start of the room. In a room's gallery, images posted in its threads are included too.
 - In an encrypted room the server can't tell which messages have attachments, so fluxchat reads through the history itself, which takes longer. It stops after about 2,000 messages at a time; click **Load older** to keep going.
-- Click an image to view it large, with **←** / **→** (or the arrow buttons) to step through the gallery, and **Jump to message** to see it in the conversation. **Esc** or clicking the image goes back to the gallery.
+- Click an image to view it large, with **←** / **→** (or the arrow buttons) to step through the gallery, and **Jump to message** to see it in the conversation. **Esc** or clicking the image goes back to the gallery. Zooming works as in any opened image; each image starts fitted.
 - Click a video to go to its message, where it plays.
 - Media hidden by your *Show media* setting, or in a room whose images you've [hidden](#hiding-a-rooms-images), stays covered: click once to show it, again to open it.
 - Thumbnails only download as they come into view. GIFs animate in the grid when *Autoplay GIFs* is on, and always when opened.

@@ -13,6 +13,7 @@
 | Ctrl/⌘ + Shift + G | Gallery of the room's (or thread's) images, videos and files |
 | Ctrl/⌘ + Shift + H | Hide / show the current room's images and videos |
 | ← / → | In an image opened from the gallery: newer / older image |
+| + / - / 0 | In an opened image: zoom in / zoom out / fit to the window |
 | Ctrl/⌘ + [ | Hide / show the room list |
 | Ctrl/⌘ + ] | Hide / show the member list |
 | Ctrl/⌘ + C | Copy selected text |

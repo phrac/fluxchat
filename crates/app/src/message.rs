@@ -58,6 +58,10 @@ pub enum Message {
     MemberFilterChanged(String),
     /// List more of the room's members than the first rows of each section.
     ShowMoreMembers,
+    /// Lightbox: the picture was zoomed or moved with the pointer.
+    LightboxZoom(crate::zoomable::Zoom),
+    /// Lightbox: zoom in (+1) / out (-1) a step, or back to fitted (0).
+    LightboxZoomStep(i8),
     /// Lightbox: save the image (by MXC URI) via a file dialog.
     SaveImage(String),
     /// Lightbox: copy the image (by MXC URI) to the clipboard.
@@ -411,7 +415,8 @@ pub enum Message {
     PickFile,
     FileDropped(std::path::PathBuf),
     FileSelected(String, String, Vec<u8>), // filename, mime, data
-    CancelUpload,
+    CancelUpload,                          // remove every pending file
+    RemoveUpload(usize),                   // remove one pending file
     UploadFailed(String),
     UploadFile,                            // trigger actual upload
 

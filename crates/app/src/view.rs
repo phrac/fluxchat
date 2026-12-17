@@ -1185,6 +1185,7 @@ impl FluxChat {
 
         let mut layers: Vec<Element<Message>> = vec![base.into()];
         crate::view_gallery::set_lightbox_nav(crate::view_gallery::is_gallery_lightbox(self.modal.as_ref()));
+        crate::view_gallery::set_lightbox_open(self.lightbox_url().is_some());
         if self.modal.is_some() {
             // A dialog has the keyboard: what its fields don't take must
             // not reach the views behind it.
@@ -3662,6 +3663,12 @@ impl FluxChat {
                         iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowLeft) => return Some(Message::GalleryStep(-1)),
                         iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowRight) => return Some(Message::GalleryStep(1)),
                         _ => {}
+                    }
+                }
+                // + / - / 0 zoom the image in a lightbox (Ctrl / Cmd held or not).
+                if crate::view_gallery::lightbox_open() && !modifiers.alt() {
+                    if let Some(direction) = crate::view_gallery::zoom_key(modified_key) {
+                        return Some(Message::LightboxZoomStep(direction));
                     }
                 }
             }

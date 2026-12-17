@@ -88,6 +88,7 @@ pub(crate) fn shortcut_groups() -> Vec<ShortcutGroup> {
                 (k("Mod+C"), "Copy the selected text"),
                 (k("Mod+A"), "Select all the text of the message under the pointer"),
                 ("\u{2190} / \u{2192}".into(), "Previous / next image, in the gallery's viewer"),
+                ("+ / - / 0".into(), "Zoom an open image in, out, or back to fitted (or scroll over it)"),
             ],
         },
         ShortcutGroup {

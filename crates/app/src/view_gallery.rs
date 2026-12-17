@@ -64,6 +64,30 @@ pub(crate) fn lightbox_nav() -> bool {
     LIGHTBOX_NAV.load(Ordering::Relaxed)
 }
 
+/// Whether a lightbox (from the gallery or the timeline) is on screen: its
+/// zoom keys work. For the same listener.
+static LIGHTBOX_OPEN: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_lightbox_open(on: bool) {
+    LIGHTBOX_OPEN.store(on, Ordering::Relaxed);
+}
+
+pub(crate) fn lightbox_open() -> bool {
+    LIGHTBOX_OPEN.load(Ordering::Relaxed)
+}
+
+/// The lightbox's zoom key in a key press, as a `LightboxZoomStep`
+/// direction: `+` / `=` in, `-` out, `0` back to fitted.
+pub(crate) fn zoom_key(modified_key: &iced::keyboard::Key) -> Option<i8> {
+    let iced::keyboard::Key::Character(c) = modified_key else { return None };
+    match c.as_str() {
+        "+" | "=" => Some(1),
+        "-" | "_" => Some(-1),
+        "0" => Some(0),
+        _ => None,
+    }
+}
+
 /// A timestamp in local time.
 fn local_time(unix_secs: u64) -> Option<chrono::DateTime<chrono::Local>> {
     use chrono::TimeZone;

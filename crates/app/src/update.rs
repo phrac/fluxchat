@@ -25,6 +25,8 @@ pub(crate) use self::media::extract_urls;
 
 /// Cache size limits
 const AVATAR_CACHE_LIMIT: usize = 1000;
+/// Files the composer holds at once (each is read into memory).
+pub(crate) const MAX_PENDING_UPLOADS: usize = 10;
 const IMAGE_CACHE_LIMIT: usize = 500;
 const URL_PREVIEW_LIMIT: usize = 200;
 /// Max entries kept in the SQLite media cache (avatars, inline images, GIFs).
@@ -253,6 +255,24 @@ fn room_names_changed(old: &[fluxchat_core::RoomInfo], new: &[fluxchat_core::Roo
 ///
 /// `on_click` names a room to open when the notification is activated
 /// (freedesktop/D-Bus only — macOS and Windows backends don't report clicks).
+/// Read files to attach, in order: a `FileSelected` for each, or an error
+/// for one that can't be read (a folder, or a file we may not read) rather
+/// than attaching nothing.
+async fn read_attachments(paths: Vec<std::path::PathBuf>) -> Vec<Message> {
+    let mut read = Vec::with_capacity(paths.len());
+    for path in paths {
+        let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().to_string();
+        read.push(match tokio::fs::read(&path).await {
+            Ok(data) => {
+                let mime = mime_from_extension(&name);
+                Message::FileSelected(name, mime, data)
+            }
+            Err(e) => Message::ShowError(format!("Couldn't attach {name}: {e}")),
+        });
+    }
+    read
+}
+
 /// `text` without `files` written out as paths or `file://` URIs — what a
 /// composer pastes as text from a file manager's copy.
 fn strip_pasted_paths(text: &str, files: &[std::path::PathBuf]) -> String {
@@ -496,7 +516,35 @@ impl FluxChat {
             }
         }
         self.track_recent_room();
+        self.settle_lightbox_zoom();
         task
+    }
+
+    /// The image the lightbox is showing, if one is open.
+    pub(crate) fn lightbox_url(&self) -> Option<&str> {
+        match &self.modal {
+            Some(crate::state::Modal::Lightbox { url, .. }) => Some(url),
+            _ => None,
+        }
+    }
+
+    /// How the lightbox shows `url`: fitted, unless that image was zoomed.
+    pub(crate) fn lightbox_zoom_of(&self, url: &str) -> crate::zoomable::Zoom {
+        match &self.lightbox_zoom {
+            Some((of, zoom)) if of == url => *zoom,
+            _ => Default::default(),
+        }
+    }
+
+    /// A zoom belongs to the image it was made on, while that image is
+    /// open: stepping to the next one, closing the lightbox, or opening
+    /// the same image again all start fitted. Checked after every message,
+    /// since the lightbox closes and changes in many places.
+    fn settle_lightbox_zoom(&mut self) {
+        let Some((of, zoom)) = &self.lightbox_zoom else { return };
+        if *zoom == Default::default() || self.lightbox_url() != Some(of.as_str()) {
+            self.lightbox_zoom = None;
+        }
     }
 
     /// Keep `recent_rooms` in step with the main view, whichever way it
@@ -772,7 +820,7 @@ impl FluxChat {
                 self.input_content = iced::widget::text_editor::Content::new();
                 self.reply_to = None;
                 self.edit_event = None;
-                self.upload_pending = None;
+                self.upload_pending.clear();
                 self.windows = vec![crate::panes::Window::new(None)];
                 self.active_window = 0;
                 self.pending_pane_focus = None;
@@ -1656,7 +1704,7 @@ impl FluxChat {
                 // caption — one event, not a file and a separate message.
                 // (Slash commands and edits still run on their own.)
                 let is_command = self.input_text.starts_with('/') && !self.input_text.starts_with("//");
-                if self.upload_pending.is_some() && !is_command && self.edit_event.is_none() {
+                if !self.upload_pending.is_empty() && !is_command && self.edit_event.is_none() {
                     return self.send_pending_upload();
                 }
                 if self.input_text.trim().is_empty() {
@@ -3129,6 +3177,23 @@ impl FluxChat {
                     },
                 ).chain(Task::done(Message::RefreshRoomList));
             }
+            Message::LightboxZoom(zoom) => {
+                if let Some(url) = self.lightbox_url().map(str::to_string) {
+                    self.lightbox_zoom = Some((url, zoom));
+                }
+            }
+            Message::LightboxZoomStep(direction) => {
+                if let Some(url) = self.lightbox_url().map(str::to_string) {
+                    use crate::zoomable::ZOOM_STEP;
+                    let zoom = self.lightbox_zoom_of(&url);
+                    let zoom = match direction {
+                        0 => Default::default(),
+                        d if d > 0 => zoom.stepped(ZOOM_STEP),
+                        _ => zoom.stepped(1.0 / ZOOM_STEP),
+                    };
+                    self.lightbox_zoom = Some((url, zoom));
+                }
+            }
             Message::SaveImage(mxc) => {
                 let core = self.core.clone();
                 return Task::perform(
@@ -3658,38 +3723,36 @@ impl FluxChat {
             Message::PickFile => {
                 return Task::perform(
                     async {
-                        let handle = rfd::AsyncFileDialog::new()
-                            .set_title("Upload file")
-                            .pick_file()
-                            .await?;
-                        let name = handle.file_name();
-                        let data = handle.read().await;
-                        let mime = mime_from_extension(&name);
-                        Some((name, mime, data))
+                        let Some(handles) = rfd::AsyncFileDialog::new()
+                            .set_title("Attach files")
+                            .pick_files()
+                            .await
+                        else {
+                            return Vec::new();
+                        };
+                        let mut picked = Vec::with_capacity(handles.len());
+                        for handle in handles {
+                            let name = handle.file_name();
+                            let data = handle.read().await;
+                            let mime = mime_from_extension(&name);
+                            picked.push(Message::FileSelected(name, mime, data));
+                        }
+                        picked
                     },
-                    |result| match result {
-                        Some((name, mime, data)) => Message::FileSelected(name, mime, data),
-                        None => Message::Noop,
-                    },
+                    Message::Batch,
                 );
             }
             Message::FileDropped(path) => {
-                return Task::perform(
-                    async move {
-                        let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().to_string();
-                        // A folder, or a file we may not read: say so rather
-                        // than attach nothing.
-                        let data = tokio::fs::read(&path).await.map_err(|e| format!("Couldn't attach {name}: {e}"))?;
-                        let mime = mime_from_extension(&name);
-                        Ok((name, mime, data))
-                    },
-                    |result: Result<_, String>| match result {
-                        Ok((name, mime, data)) => Message::FileSelected(name, mime, data),
-                        Err(e) => Message::ShowError(e),
-                    },
-                );
+                // The window gets one event per file of a multi-file drop.
+                return Task::perform(read_attachments(vec![path]), Message::Batch);
             }
             Message::FileSelected(name, mime, data) => {
+                if self.upload_pending.len() >= MAX_PENDING_UPLOADS {
+                    self.help_text = Some(format!(
+                        "Up to {MAX_PENDING_UPLOADS} files at a time: {name} wasn't attached"
+                    ));
+                    return Task::none();
+                }
                 if let Some(limit) = self.max_upload_size {
                     if data.len() as u64 > limit {
                         self.help_text = Some(format!(
@@ -3700,7 +3763,7 @@ impl FluxChat {
                         return Task::none();
                     }
                 }
-                self.upload_pending = Some((name, mime, data));
+                self.upload_pending.push((name, mime, data));
             }
             Message::PasteClipboardImage => {
                 if self.selected_room_id.is_none() || self.modal.is_some() {
@@ -3743,18 +3806,19 @@ impl FluxChat {
                         iced::widget::text_editor::Motion::DocumentEnd,
                     ));
                 }
-                let mut files = files.into_iter();
-                let Some(first) = files.next() else { return Task::none() };
-                if files.next().is_some() {
-                    self.help_text = Some("One file per message: attached the first one".into());
-                }
-                return self.update(Message::FileDropped(first));
+                // Read in one task, so they're attached in the order copied.
+                return Task::perform(read_attachments(files), Message::Batch);
             }
             Message::MaxUploadSizeLoaded(limit) => {
                 self.max_upload_size = limit;
             }
             Message::CancelUpload => {
-                self.upload_pending = None;
+                self.upload_pending.clear();
+            }
+            Message::RemoveUpload(index) => {
+                if index < self.upload_pending.len() {
+                    self.upload_pending.remove(index);
+                }
             }
             Message::UploadFile => {
                 return self.send_pending_upload();
@@ -6165,11 +6229,15 @@ impl FluxChat {
         self.selected_room_id.as_deref().map(fluxchat_core::timeline::real_room_id)
     }
 
-    /// Send the pending attachment into the current view, with whatever is
-    /// typed in the composer as its caption (and the pending reply, if any).
+    /// Send the pending attachments into the current view, one message
+    /// each and in order, the first carrying whatever is typed in the
+    /// composer as its caption (and the pending reply, if any).
     fn send_pending_upload(&mut self) -> Task<Message> {
         let Some(key) = self.selected_room_id.clone() else { return Task::none() };
-        let Some((name, mime, data)) = self.upload_pending.take() else { return Task::none() };
+        if self.upload_pending.is_empty() {
+            return Task::none();
+        }
+        let files = std::mem::take(&mut self.upload_pending);
         let mut caption = std::mem::take(&mut self.input_text);
         if caption.starts_with("//") {
             caption.remove(0);
@@ -6184,10 +6252,25 @@ impl FluxChat {
         let send = Task::perform(
             async move {
                 let client = core.get_client().await.map_err(|e| e.to_string())?;
-                fluxchat_core::timeline::send_attachment(
-                    &client, &core.timelines, &key, &name, &mime, data,
-                    Some(caption.as_str()), reply_to.as_deref(),
-                ).await.map_err(|e| e.to_string())
+                // One after the other: the room's send queue keeps them in
+                // this order. The caption and reply go with the first file
+                // that is queued, so a file that failed doesn't take them.
+                let mut caption = Some(caption);
+                let mut reply_to = reply_to;
+                let mut failed = Vec::new();
+                for (name, mime, data) in files {
+                    match fluxchat_core::timeline::send_attachment(
+                        &client, &core.timelines, &key, &name, &mime, data,
+                        caption.as_deref(), reply_to.as_deref(),
+                    ).await {
+                        Ok(()) => {
+                            caption = None;
+                            reply_to = None;
+                        }
+                        Err(e) => failed.push(format!("{name}: {e}")),
+                    }
+                }
+                if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
             },
             |r| match r {
                 Ok(()) => Message::Noop,

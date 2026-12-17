@@ -97,8 +97,8 @@ Ideas and pull requests are welcome.
 - Markdown, code blocks with syntax highlighting and a copy button, highlighted diffs, inline LaTeX
 - Replies, edits, deletions, reactions, forwarding, pins
 - Mentions with autocomplete, `:emoji:` shortcodes, full emoji picker
-- Images, video, voice messages (hold to talk), files with PDF previews, GIFs, stickers, polls, locations
-- Captions: attach a file and type a message, sent together as one
+- Images (open one to zoom in and move around it), video, voice messages (hold to talk), files with PDF previews, GIFs, stickers, polls, locations
+- Captions: attach a file and type a message, sent together as one; attach several files at once
 - Gallery of every image, video and file in a room or thread, back to its first message (encrypted rooms included)
 - Link previews, read receipts, typing indicators, per-room drafts
 - Rooms open at your first unread message, marked by a NEW line

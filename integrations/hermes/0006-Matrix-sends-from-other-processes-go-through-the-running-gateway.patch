@@ -1,0 +1,507 @@
+From dbbf439bb036da286b1a8ab8e77d2e8c2613442b Mon Sep 17 00:00:00 2001
+From: phrac <phrac@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 08:15:49 -0600
+Subject: [PATCH] Matrix: sends from other processes go through the running
+ gateway
+
+A Matrix device has one crypto store, and the gateway's client keeps its
+Olm sessions in memory (mautrix PgCryptoStore._olm_cache). `hermes send`
+and kanban workers have no live adapter of their own, so they opened an
+ephemeral MatrixAdapter on the same store, sent, and disconnected. That
+send advances an Olm session on disk which the gateway never rereads, so
+the gateway's next room-key share reuses an Olm message index. The
+recipient's client rejects it (vodozemac MissingMessageKey), the megolm
+key inside is lost, and every message of that megolm session is
+undecryptable to them until the session rotates.
+
+- New control-socket verb `matrix-send` (gateway/outbound/via_gateway.py):
+  the gateway sends through the live adapter of the caller's profile, on
+  its own loop, under the same shared-bot rule as in-process sends.
+- `_send_matrix_via_adapter` outside the gateway's process asks the
+  gateway first. A gateway that was reached and did not send (an older
+  one without the verb, a timeout, a failed send) is an error, never a
+  second client; only when no gateway holds the adapter does the caller
+  connect on its own, as before.
+- The verb has its own worker pool, so a slow upload never holds the
+  workers `identify` answers on.
+
+Tests: tests/gateway/outbound/test_matrix_send_via_gateway.py.
+---
+ gateway/control_dispatch.py                   |   2 +
+ gateway/outbound/senders.py                   |  15 +-
+ gateway/outbound/via_gateway.py               | 149 ++++++++++++
+ gateway/run_bootstrap.py                      |   6 +-
+ .../outbound/test_matrix_send_via_gateway.py  | 221 ++++++++++++++++++
+ 5 files changed, 390 insertions(+), 3 deletions(-)
+ create mode 100644 gateway/outbound/via_gateway.py
+ create mode 100644 tests/gateway/outbound/test_matrix_send_via_gateway.py
+
+diff --git a/gateway/control_dispatch.py b/gateway/control_dispatch.py
+index 6900dad91c..d345285cdd 100644
+--- a/gateway/control_dispatch.py
++++ b/gateway/control_dispatch.py
+@@ -19,6 +19,8 @@ class ControlRequestDispatcher:
+             # never hold the workers identify/session-ticket answer on.
+             'cron-fire': ThreadPoolExecutor(thread_name_prefix='gateway-cron-fire'),
+             'cron-run-now': ThreadPoolExecutor(thread_name_prefix='gateway-cron-run-now'),
++            # A Matrix send for another process waits out uploads on the gateway loop.
++            'matrix-send': ThreadPoolExecutor(thread_name_prefix='gateway-matrix-send'),
+         }
+ 
+     async def dispatch(
+diff --git a/gateway/outbound/senders.py b/gateway/outbound/senders.py
+index 352d3db281..ad0a962a90 100644
+--- a/gateway/outbound/senders.py
++++ b/gateway/outbound/senders.py
+@@ -1,6 +1,7 @@
+ """Standalone per-platform senders and error helpers for send_message."""
+ 
+ from pm import install_hint
++import asyncio
+ import contextlib
+ import inspect
+ import logging
+@@ -213,7 +214,8 @@ async def _resolve_slack_user_target(token, chat_id):
+ async def _send_matrix_via_adapter(pconfig, chat_id, message, media_files=None, thread_id=None):
+     """Matrix adapter send (native media preserved). Prefer the live gateway adapter's persistent
+     olm/megolm session: ephemeral per-send connects re-init E2EE and claim one-time keys, which
+-    under bursts exhausts recipient OTKs and silently drops messages — ephemeral is cron-only.
++    under bursts exhausts recipient OTKs and silently drops messages — ephemeral is only for when
++    no gateway is running (outside the gateway's process the send goes to it: ``via_gateway``).
+ 
+     When a live gateway adapter is available (i.e. the tool runs inside a running gateway), the persistent
+     connection is reused — one olm/megolm session for all sends. This avoids per-message E2EE re-init storms
+@@ -223,7 +225,7 @@ async def _send_matrix_via_adapter(pconfig, chat_id, message, media_files=None,
+     metadata = {"thread_id": thread_id} if thread_id else None
+     from gateway.config import Platform
+     try:
+-        _, live_adapter = _live_adapter(Platform.MATRIX, chat_id, thread_id, lookup_failed_warning=(
++        runner, live_adapter = _live_adapter(Platform.MATRIX, chat_id, thread_id, lookup_failed_warning=(
+             "Matrix: live gateway adapter lookup failed; falling back to an "
+             "ephemeral connect (may re-init E2EE per send)"))
+     except SharedBotTargetRefused as e:
+@@ -231,6 +233,15 @@ async def _send_matrix_via_adapter(pconfig, chat_id, message, media_files=None,
+     if live_adapter is not None:
+         # Owned by the gateway — must NOT be disconnected (return before the ephemeral ``finally``).
+         return await _matrix_send_core(live_adapter, chat_id, message, media_files, metadata)
++    if runner is None:
++        # Not the gateway's process (``hermes send``, a kanban worker). If a gateway is running it
++        # holds this device's crypto store, with its Olm sessions cached in memory: a second client
++        # on that store desyncs them and the gateway's next room key is lost to every recipient.
++        # Hand it the send; connect here only when no gateway holds the adapter.
++        from gateway.outbound.via_gateway import send_through_gateway
++        routed = await asyncio.to_thread(send_through_gateway, chat_id, message, media_files, thread_id)
++        if routed is not None:
++            return routed
+     try:
+         from plugins.platforms.matrix.adapter import MatrixAdapter
+     except ImportError:
+diff --git a/gateway/outbound/via_gateway.py b/gateway/outbound/via_gateway.py
+new file mode 100644
+index 0000000000..bbfc452039
+--- /dev/null
++++ b/gateway/outbound/via_gateway.py
+@@ -0,0 +1,149 @@
++"""Matrix sends from a process that is not the gateway, handed to the gateway that is running.
++
++A Matrix device has one crypto store, and the gateway's client keeps its Olm sessions in memory
++(mautrix ``PgCryptoStore._olm_cache``). A second client on the same store — the ephemeral adapter
++``hermes send`` and kanban workers opened when they had no live adapter of their own — advances an
++Olm session on disk that the gateway never rereads, so the gateway's next room-key share reuses an
++Olm message index. The recipient's client rejects it, the megolm key inside is gone, and every
++message of that megolm session is undecryptable to them until the session rotates.
++
++So while a gateway holds the profile's Matrix adapter, every other process sends through it
++(``matrix-send`` on the control socket). An ephemeral connect is only for when no gateway holds it.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import concurrent.futures
++import json
++import logging
++import os
++from pathlib import Path
++from typing import Any, Callable, Optional
++
++logger = logging.getLogger(__name__)
++
++SEND_VERB = "matrix-send"
++# One send, media uploads included, on the gateway's loop.
++_SEND_TIMEOUT = 120.0
++# The client waits a little longer than the gateway works, so a slow send is answered, not abandoned.
++_CLIENT_TIMEOUT = _SEND_TIMEOUT + 10.0
++# The control socket takes one JSON line of at most 64 KiB (control_socket._MAX_REQUEST_BYTES).
++_MAX_PARAMS_BYTES = 60 * 1024
++
++
++def _error(text: str) -> dict:
++    from gateway.outbound.senders import _error as error
++    return error(text)
++
++
++def _live_matrix_adapter(runner: Any, profile: Optional[str]) -> Any:
++    """The gateway's live Matrix adapter for *profile* (None: its own home), by the rule
++    ``senders._live_adapter`` uses in-process: the profile's own map, never the default bot's."""
++    from gateway.config import Platform
++    resolve = getattr(runner, "_authorization_adapter", None)
++    if callable(resolve):
++        return resolve(Platform.MATRIX, profile)
++    return (getattr(runner, "adapters", None) or {}).get(Platform.MATRIX)
++
++
++def _served_profile(runner: Any, home: Optional[str]) -> tuple[bool, Optional[str]]:
++    """``(served, profile name)`` for a send from *home*: name None for this gateway's own home (or
++    no home given), served False when this gateway does not serve *home*. (``cron_fire``'s rule.)"""
++    from hermes_constants import get_routing_process_hermes_home, hermes_home_key
++    if not home or hermes_home_key(Path(home)) == hermes_home_key(get_routing_process_hermes_home()):
++        return True, None
++    lookup = getattr(runner, "_served_profile_for_home", None)
++    name = lookup(Path(home)) if callable(lookup) else None
++    return name is not None, name
++
++
++def matrix_send_verb(runner: Any, loop: Any) -> Callable[[dict], dict]:
++    """Control-socket ``matrix-send`` handler. Params: ``chat_id``, ``message``, ``media_files``
++    (``[[path, is_voice], ...]``, paths as this host sees them), ``thread_id`` and ``home`` (the
++    caller's Hermes home: a multiplexer holds an adapter per profile).
++
++    Answers ``{"handled": False}`` when this gateway holds no Matrix adapter for that home (the caller
++    may then connect on its own: nothing else has the store open), else ``{"handled": True,
++    "result": <the sender's result dict>}``. Runs on the socket's executor; the send itself runs on
++    the gateway loop, where the adapter lives."""
++
++    def _handler(params: dict) -> dict:
++        from gateway.config import Platform
++        from gateway.outbound.senders import _matrix_send_core
++        chat_id, message = params.get("chat_id"), params.get("message")
++        if not isinstance(chat_id, str) or not chat_id or not isinstance(message, str):
++            raise ValueError("matrix-send needs chat_id and message")
++        media_files = [(str(item[0]), bool(item[1]) if len(item) > 1 else False)
++                       for item in params.get("media_files") or [] if isinstance(item, (list, tuple)) and item]
++        thread_id = params.get("thread_id") or None
++        served, profile = _served_profile(runner, params.get("home"))
++        adapter = _live_matrix_adapter(runner, profile) if served else None
++        if adapter is None:
++            return {"handled": False}
++        allowed = getattr(runner, "_shared_bot_target_allowed", None)
++        if callable(allowed) and not allowed(Platform.MATRIX, profile, chat_id, thread_id):
++            return {"handled": True, "result": _error(
++                f"Profile '{profile}' shares the default profile's bot and no gateway.profile_routes entry "
++                f"routes matrix:{chat_id} to it; refusing to send through the shared bot.")}
++        future = asyncio.run_coroutine_threadsafe(
++            _matrix_send_core(adapter, chat_id, message, media_files, {"thread_id": thread_id} if thread_id else None),
++            loop)
++        try:
++            result = future.result(timeout=_SEND_TIMEOUT)
++        except concurrent.futures.TimeoutError:
++            future.cancel()
++            result = _error(f"Matrix send through the gateway timed out after {_SEND_TIMEOUT:.0f}s")
++        except Exception as exc:
++            result = _error(f"Matrix send failed: {exc}")
++        return {"handled": True, "result": result}
++
++    return _handler
++
++
++def _socket_homes() -> list[Path]:
++    """Homes whose gateway may hold this process' Matrix adapter: its own, then the root (a
++    multiplexing gateway serves the profiles under it)."""
++    from hermes_constants import get_default_hermes_root, get_hermes_home
++    homes: list[Path] = []
++    for home in (get_hermes_home(), get_default_hermes_root()):
++        home = Path(home)
++        if all(home.resolve(strict=False) != seen.resolve(strict=False) for seen in homes):
++            homes.append(home)
++    return homes
++
++
++def send_through_gateway(chat_id: str, message: str, media_files=None, thread_id=None) -> Optional[dict]:
++    """Send through the running gateway's Matrix adapter. Blocking; call it off the event loop.
++
++    Returns the send's result dict when a gateway holds this home's adapter — an error dict when it
++    was reached and the send did not go through: the store is the gateway's, so this never falls
++    back to a second client. Returns None when no gateway holds it and connecting here is safe."""
++    from gateway.control_socket import query_gateway_control_checked
++    from hermes_constants import get_hermes_home
++    params = {"chat_id": chat_id, "message": message, "home": str(get_hermes_home()),
++              "media_files": [[os.path.abspath(str(item[0])), bool(item[1]) if len(item) > 1 else False]
++                              for item in media_files or []]}
++    if thread_id:
++        params["thread_id"] = thread_id
++    too_big = len(json.dumps(params).encode("utf-8")) > _MAX_PARAMS_BYTES
++    for home in _socket_homes():
++        if too_big:
++            # Nothing was sent: only refuse when a gateway is really there to own the store.
++            from gateway.control_socket import identify_gateway
++            if identify_gateway(home) is None:
++                continue
++            return _error("Matrix message is too long to hand to the running gateway in one piece; send it in parts.")
++        answer, reached = query_gateway_control_checked(home, SEND_VERB, params=params, timeout=_CLIENT_TIMEOUT)
++        if not reached:
++            continue
++        if answer is None:
++            logger.warning("Matrix: the gateway at %s did not take a %s request; not opening a second client "
++                           "on its crypto store", home, SEND_VERB)
++            return _error("A Hermes gateway is running but did not take the Matrix send (it may predate "
++                          "`matrix-send`: restart it with `hermes gateway restart`). Not sent: a second "
++                          "Matrix client on the gateway's crypto store breaks its encryption.")
++        if answer.get("handled"):
++            result = answer.get("result")
++            return result if isinstance(result, dict) else _error("The gateway gave no result for the Matrix send")
++    return None
+diff --git a/gateway/run_bootstrap.py b/gateway/run_bootstrap.py
+index 13d8f106ee..c5432223d9 100644
+--- a/gateway/run_bootstrap.py
++++ b/gateway/run_bootstrap.py
+@@ -331,6 +331,7 @@ async def _start_gateway_start_control_socket(runner):
+         from gateway.run_active_work_verb import active_work_verb
+         from gateway.relay.link import relay_link_verb
+         from gateway.cron_fire import FIRE_VERB, RUN_NOW_VERB, cron_fire_verb, cron_run_now_verb
++        from gateway.outbound.via_gateway import SEND_VERB as MATRIX_SEND_VERB, matrix_send_verb
+         from gateway.drain_control import RESTART_WAIT_REASON
+         descriptor = runner.session_runtime_descriptor
+ 
+@@ -459,7 +460,10 @@ async def _start_gateway_start_control_socket(runner):
+                            # scheduled jobs never depend on the API server channel.
+                            FIRE_VERB: cron_fire_verb(runner, _main_loop),
+                            # Its Run now, while serve relays its chats here (dashboard.sessions: gateway).
+-                           RUN_NOW_VERB: cron_run_now_verb(runner, _main_loop)})
++                           RUN_NOW_VERB: cron_run_now_verb(runner, _main_loop),
++                           # Matrix sends from other processes (`hermes send`, kanban workers) go out
++                           # through the live adapter: a second client on its crypto store breaks E2EE.
++                           MATRIX_SEND_VERB: matrix_send_verb(runner, _main_loop)})
+         _control_server.ticket_store = runner.session_ticket_store
+         # The public client lookup answers from the same descriptor ``identify`` does.
+         from gateway.control_resolve import resolve_profile_handler
+diff --git a/tests/gateway/outbound/test_matrix_send_via_gateway.py b/tests/gateway/outbound/test_matrix_send_via_gateway.py
+new file mode 100644
+index 0000000000..3ba30fd9f8
+--- /dev/null
++++ b/tests/gateway/outbound/test_matrix_send_via_gateway.py
+@@ -0,0 +1,221 @@
++"""Matrix sends from outside the gateway's process go through the gateway (``matrix-send``).
++
++A second Matrix client on the gateway's crypto store desyncs its cached Olm sessions; the gateway's
++next room key is then lost to every recipient. These tests pin the routing: a reachable gateway
++that holds the adapter sends; one that was reached and failed is never worked around with a second
++client; only with no gateway holding the adapter does the caller connect on its own."""
++
++import asyncio
++import sys
++from pathlib import Path
++from types import SimpleNamespace
++from unittest.mock import patch
++
++import pytest
++
++from gateway.config import Platform
++from gateway.control_socket import GatewayControlServer
++from gateway.outbound import via_gateway
++from gateway.outbound.senders import _send_matrix_via_adapter
++from gateway.outbound.via_gateway import SEND_VERB, matrix_send_verb, send_through_gateway
++
++pytestmark = pytest.mark.platforms("posix")  # the control socket's Unix transport
++
++ROOM = "!room:example.com"
++
++
++class LiveAdapter:
++    def __init__(self):
++        self.calls = []
++        self.threads = set()
++
++    async def send(self, chat_id, message, metadata=None):
++        import threading
++        self.threads.add(threading.get_ident())
++        self.calls.append(("send", chat_id, message, metadata))
++        return SimpleNamespace(success=True, message_id="$text", error=None)
++
++    async def send_document(self, chat_id, path, metadata=None):
++        self.calls.append(("send_document", chat_id, path, metadata))
++        return SimpleNamespace(success=True, message_id="$doc", error=None)
++
++
++class Ephemeral:
++    """Stands in for ``MatrixAdapter``: records that a second client was opened."""
++    opened = []
++
++    def __init__(self, _config):
++        pass
++
++    async def connect(self):
++        Ephemeral.opened.append("connect")
++        return True
++
++    async def send(self, chat_id, message, metadata=None):
++        return SimpleNamespace(success=True, message_id="$ephemeral", error=None)
++
++    async def disconnect(self):
++        Ephemeral.opened.append("disconnect")
++
++
++@pytest.fixture(autouse=True)
++def _no_second_client():
++    Ephemeral.opened = []
++    yield
++
++
++@pytest.fixture()
++def home(tmp_path: Path, monkeypatch) -> Path:
++    d = tmp_path / "h" / ".hermes"
++    d.mkdir(parents=True)
++    monkeypatch.setattr(via_gateway, "_socket_homes", lambda: [d])
++    monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: d)
++    # The gateway in these tests serves that home as its own.
++    monkeypatch.setattr("hermes_constants.get_routing_process_hermes_home", lambda: d)
++    return d
++
++
++def _send_from_another_process(**kwargs):
++    """``_send_matrix_via_adapter`` as ``hermes send`` runs it: no gateway runner in this process."""
++    with patch("gateway.run._gateway_runner_ref", return_value=None), \
++            patch.dict(sys.modules, {"plugins.platforms.matrix.adapter": SimpleNamespace(MatrixAdapter=Ephemeral)}):
++        return asyncio.run(_send_matrix_via_adapter(
++            SimpleNamespace(enabled=True, token="tok", extra={}), ROOM, "report attached", **kwargs))
++
++
++def _with_gateway(home: Path, runner, call):
++    """Run blocking ``call`` against a control server whose ``matrix-send`` serves *runner*."""
++    async def scenario():
++        loop = asyncio.get_running_loop()
++        server = GatewayControlServer(home, verb_handlers={SEND_VERB: matrix_send_verb(runner, loop)})
++        assert await server.start()
++        try:
++            return await loop.run_in_executor(None, call)
++        finally:
++            await server.stop()
++    return asyncio.run(scenario())
++
++
++def test_a_send_from_another_process_goes_out_through_the_gateways_adapter(home: Path, tmp_path: Path):
++    doc = tmp_path / "doc.pdf"
++    doc.write_bytes(b"%PDF-1.4")
++    live = LiveAdapter()
++    runner = SimpleNamespace(adapters={Platform.MATRIX: live})
++
++    import threading
++    loop_thread = []
++
++    def call():
++        return _send_from_another_process(media_files=[(str(doc), False)], thread_id="$root")
++
++    async def scenario():
++        loop_thread.append(threading.get_ident())
++        loop = asyncio.get_running_loop()
++        server = GatewayControlServer(home, verb_handlers={SEND_VERB: matrix_send_verb(runner, loop)})
++        assert await server.start()
++        try:
++            return await loop.run_in_executor(None, call)
++        finally:
++            await server.stop()
++
++    result = asyncio.run(scenario())
++    assert result["success"] is True and result["message_id"] == "$doc"
++    assert live.calls == [("send", ROOM, "report attached", {"thread_id": "$root"}),
++                          ("send_document", ROOM, str(doc), {"thread_id": "$root"})]
++    assert live.threads == set(loop_thread), "the adapter is driven on the gateway's loop"
++    assert Ephemeral.opened == [], "no second client on the gateway's crypto store"
++
++
++def test_a_gateway_that_holds_no_matrix_adapter_leaves_the_caller_to_connect(home: Path, monkeypatch):
++    result = _with_gateway(home, SimpleNamespace(adapters={}), _send_from_another_process)
++    assert result["success"] is True and result["message_id"] == "$ephemeral"
++    assert Ephemeral.opened == ["connect", "disconnect"]
++    # Nor does a gateway that serves some other home hold this one's store.
++    Ephemeral.opened = []
++    monkeypatch.setattr("hermes_constants.get_routing_process_hermes_home", lambda: home.parent / "other")
++    result = _with_gateway(home, SimpleNamespace(adapters={Platform.MATRIX: LiveAdapter()}), _send_from_another_process)
++    assert result["message_id"] == "$ephemeral" and Ephemeral.opened == ["connect", "disconnect"]
++
++
++def test_with_no_gateway_running_the_caller_connects_as_before(home: Path):
++    assert send_through_gateway(ROOM, "hi") is None
++    result = _send_from_another_process()
++    assert result["success"] is True and Ephemeral.opened == ["connect", "disconnect"]
++
++
++def test_a_gateway_that_was_reached_and_failed_is_never_worked_around(home: Path):
++    """An older gateway without the verb, a timeout, a crash mid-request: the store is still the
++    gateway's, so the answer is an error, not a second client."""
++    async def scenario():
++        server = GatewayControlServer(home)  # knows no matrix-send
++        assert await server.start()
++        try:
++            return await asyncio.get_running_loop().run_in_executor(None, _send_from_another_process)
++        finally:
++            await server.stop()
++
++    result = asyncio.run(scenario())
++    assert "error" in result and "gateway" in result["error"]
++    assert Ephemeral.opened == []
++
++
++def test_a_failed_send_through_the_gateway_is_reported_not_retried_on_a_second_client(home: Path):
++    class Failing(LiveAdapter):
++        async def send(self, chat_id, message, metadata=None):
++            return SimpleNamespace(success=False, message_id=None, error="M_FORBIDDEN")
++
++    result = _with_gateway(home, SimpleNamespace(adapters={Platform.MATRIX: Failing()}), _send_from_another_process)
++    assert "M_FORBIDDEN" in result["error"]
++    assert Ephemeral.opened == []
++
++
++def test_the_gateways_own_process_still_uses_its_adapter_directly(home: Path):
++    live = LiveAdapter()
++    with patch("gateway.run._gateway_runner_ref", return_value=SimpleNamespace(adapters={Platform.MATRIX: live})), \
++            patch.object(via_gateway, "send_through_gateway", side_effect=AssertionError("not over the socket")):
++        result = asyncio.run(_send_matrix_via_adapter(SimpleNamespace(enabled=True, token="tok", extra={}), ROOM, "hi"))
++    assert result["success"] is True and [c[0] for c in live.calls] == ["send"]
++
++
++def test_the_verb_serves_the_callers_profile_and_refuses_a_shared_bot_target(home: Path):
++    """A multiplexer holds an adapter per profile: the send goes out as the caller's, and a
++    satellite on the default bot may only reach targets routed to it (as in-process)."""
++    own, scribe = LiveAdapter(), LiveAdapter()
++    allowed = []
++
++    class Runner:
++        adapters = {Platform.MATRIX: own}
++
++        def _served_profile_for_home(self, path):
++            return "scribe" if Path(path).name == "scribe" else None
++
++        def _authorization_adapter(self, platform, profile=None):
++            return {None: own, "scribe": scribe}.get(profile) if platform is Platform.MATRIX else None
++
++        def _shared_bot_target_allowed(self, platform, profile, chat_id, thread_id=None):
++            allowed.append((profile, chat_id))
++            return chat_id != "!elsewhere:example.com"
++
++    async def scenario():
++        handler = matrix_send_verb(Runner(), asyncio.get_running_loop())
++        run = lambda params: asyncio.get_running_loop().run_in_executor(None, handler, params)
++        sent = await run({"chat_id": ROOM, "message": "hi", "home": str(home / "profiles" / "scribe")})
++        refused = await run({"chat_id": "!elsewhere:example.com", "message": "hi",
++                             "home": str(home / "profiles" / "scribe")})
++        unserved = await run({"chat_id": ROOM, "message": "hi", "home": str(home / "profiles" / "nobody")})
++        return sent, refused, unserved
++
++    sent, refused, unserved = asyncio.run(scenario())
++    assert sent["handled"] and sent["result"]["success"] is True
++    assert [c[0] for c in scribe.calls] == ["send"] and own.calls == []
++    assert refused["handled"] and "shared bot" in refused["result"]["error"]
++    assert unserved == {"handled": False}
++    assert ("scribe", ROOM) in allowed
++
++
++def test_a_message_too_long_for_one_request_is_refused_only_when_a_gateway_is_there(home: Path):
++    long = "x" * (70 * 1024)
++    assert send_through_gateway(ROOM, long) is None, "no gateway: the caller connects itself"
++    result = _with_gateway(home, SimpleNamespace(adapters={Platform.MATRIX: LiveAdapter()}),
++                           lambda: send_through_gateway(ROOM, long))
++    assert "too long" in result["error"]
+-- 
+2.47.3
+

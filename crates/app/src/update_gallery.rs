@@ -421,6 +421,145 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_zoom_belongs_to_the_image_it_was_made_on() {
+        use crate::zoomable::{Zoom, ZOOM_STEP};
+        let mut app = open_room(vec![image("$b", 20), image("$a", 30)]);
+        let zoom = |app: &crate::state::FluxChat| app.lightbox_zoom_of(app.lightbox_url().unwrap_or_default());
+        // Nothing to zoom without a lightbox.
+        let _ = app.update(Message::LightboxZoomStep(1));
+        assert!(app.lightbox_zoom.is_none());
+
+        let _ = app.update(Message::GalleryOpen("$a".into()));
+        assert_eq!(zoom(&app), Zoom::default());
+        let _ = app.update(Message::LightboxZoomStep(1));
+        let _ = app.update(Message::LightboxZoomStep(1));
+        assert!((zoom(&app).scale - 2.0).abs() < 1e-3, "two steps double it: {:?}", zoom(&app));
+        let _ = app.update(Message::LightboxZoomStep(-1));
+        assert!((zoom(&app).scale - ZOOM_STEP).abs() < 1e-3);
+        // What the pointer did to it is taken as it comes.
+        let moved = Zoom { scale: 3.0, x: 40.0, y: -12.0 };
+        let _ = app.update(Message::LightboxZoom(moved));
+        assert_eq!(zoom(&app), moved);
+        // Back to fitted, and nothing is remembered.
+        let _ = app.update(Message::LightboxZoomStep(0));
+        assert!(app.lightbox_zoom.is_none());
+        let _ = app.update(Message::LightboxZoomStep(-1));
+        assert_eq!(zoom(&app), Zoom::default(), "never smaller than fitted");
+
+        // The next image starts fitted...
+        let _ = app.update(Message::LightboxZoom(moved));
+        let _ = app.update(Message::GalleryStep(1));
+        assert_eq!(app.lightbox_url(), Some("mxc://x/$b"));
+        assert_eq!(zoom(&app), Zoom::default());
+        assert!(app.lightbox_zoom.is_none());
+        // ...and so does the same one, opened again.
+        let _ = app.update(Message::LightboxZoom(moved));
+        let _ = app.update(Message::Escape);
+        assert!(matches!(app.modal, Some(Modal::Gallery)));
+        let _ = app.update(Message::GalleryOpen("$b".into()));
+        assert_eq!(zoom(&app), Zoom::default());
+    }
+
+    #[test]
+    fn the_zoom_keys_are_read_as_typed() {
+        use crate::view_gallery::zoom_key;
+        use iced::keyboard::Key;
+        let typed = |c: &str| zoom_key(&Key::Character(c.into()));
+        assert_eq!(typed("+"), Some(1));
+        assert_eq!(typed("="), Some(1), "the same key without Shift");
+        assert_eq!(typed("-"), Some(-1));
+        assert_eq!(typed("0"), Some(0));
+        assert_eq!(typed("1"), None);
+        assert_eq!(zoom_key(&Key::Named(iced::keyboard::key::Named::Enter)), None);
+    }
+
+    /// The lightbox's picture in a laid-out view: its largest leaf.
+    fn picture_of(bench: &crate::view::bench::Bench) -> iced::Rectangle {
+        bench.leaves().into_iter()
+            .max_by(|a, b| (a.width * a.height).total_cmp(&(b.width * b.height)))
+            .expect("a picture")
+    }
+
+    #[tokio::test]
+    async fn the_lightbox_zooms_about_the_cursor_drags_and_steps_back_on_a_click() {
+        use crate::view::bench::Bench;
+        use crate::zoomable::Zoom;
+        use iced::mouse::{Button, Event as Mouse, ScrollDelta};
+        use iced::{Event, Point};
+        const WINDOW: (f32, f32) = (1000.0, 800.0);
+        let url = "mxc://x/$a";
+        let mut app = open_room(vec![image("$a", 30)]);
+        // Twice as wide as it is tall.
+        app.image_cache.insert(url.into(), iced::widget::image::Handle::from_rgba(200, 100, vec![255; 200 * 100 * 4]));
+        app.modal = Some(Modal::Lightbox { url: url.into(), from_gallery: false });
+        let zoom_in = |messages: &[Message]| messages.iter().find_map(|m| match m {
+            Message::LightboxZoom(zoom) => Some(*zoom),
+            _ => None,
+        });
+        let closes = |messages: &[Message]| messages.iter().any(|m| matches!(m, Message::CloseModal));
+
+        // Fitted: as wide as the stage, its proportions kept (and enlarged
+        // to it, as before there was any zoom).
+        let (fitted, wheel) = {
+            let mut bench = Bench::new(app.view_lightbox_modal(url, false), WINDOW).await;
+            let fitted = picture_of(&bench);
+            assert!(fitted.width > 800.0 && (fitted.width / fitted.height - 2.0).abs() < 0.01, "{fitted:?}");
+            // A quarter in from its left edge, the wheel goes up a notch.
+            let at = Point::new(fitted.x + fitted.width / 4.0, fitted.center_y());
+            assert!(bench.move_to(at).is_empty());
+            let wheel = bench.send(Event::Mouse(Mouse::WheelScrolled { delta: ScrollDelta::Lines { x: 0.0, y: 1.0 } }));
+            (fitted, zoom_in(&wheel).expect("the wheel zooms"))
+        };
+        assert!((wheel.scale - 1.2).abs() < 1e-3 && wheel.x > 0.0, "{wheel:?}");
+        let _ = app.update(Message::LightboxZoom(wheel));
+        {
+            let bench = Bench::new(app.view_lightbox_modal(url, false), WINDOW).await;
+            let zoomed = picture_of(&bench);
+            assert!((zoomed.width - fitted.width * 1.2).abs() < 0.5, "{zoomed:?} from {fitted:?}");
+            assert!((zoomed.height - fitted.height * 1.2).abs() < 0.5);
+            // The spot under the cursor is the same spot of the picture.
+            let cursor = fitted.x + fitted.width / 4.0;
+            assert!((zoomed.x + zoomed.width / 4.0 - cursor).abs() < 0.5, "{zoomed:?}");
+        }
+
+        // Well in: a drag moves it, as far as its edge and no further, and
+        // letting go is not a click.
+        let _ = app.update(Message::LightboxZoom(Zoom { scale: 4.0, x: 0.0, y: 0.0 }));
+        {
+            let mut bench = Bench::new(app.view_lightbox_modal(url, false), WINDOW).await;
+            let big = picture_of(&bench);
+            let middle = Point::new(500.0, 400.0);
+            let _ = bench.move_to(middle);
+            assert!(bench.send(Event::Mouse(Mouse::ButtonPressed(Button::Left))).is_empty(), "a press alone does nothing");
+            let dragged = zoom_in(&bench.move_to(Point::new(560.0, 380.0))).expect("a drag moves it");
+            assert_eq!((dragged.scale, dragged.x, dragged.y), (4.0, 60.0, -20.0));
+            let far = zoom_in(&bench.move_to(Point::new(9000.0, 400.0))).expect("still dragging");
+            let spare = (big.width - fitted.width) / 2.0;
+            assert!((far.x - spare).abs() < 0.5, "stops with its left edge at the stage's: {far:?}, {spare}");
+            let released = bench.send(Event::Mouse(Mouse::ButtonReleased(Button::Left)));
+            assert!(zoom_in(&released).is_none() && !closes(&released));
+            // A click on it goes back to fitted; the lightbox stays.
+            let _ = bench.move_to(middle);
+            let _ = bench.send(Event::Mouse(Mouse::ButtonPressed(Button::Left)));
+            let clicked = bench.send(Event::Mouse(Mouse::ButtonReleased(Button::Left)));
+            assert_eq!(zoom_in(&clicked), Some(Zoom::default()));
+            assert!(!closes(&clicked));
+        }
+
+        // Fitted again, a click closes it and a drag does nothing.
+        let _ = app.update(Message::LightboxZoomStep(0));
+        let mut bench = Bench::new(app.view_lightbox_modal(url, false), WINDOW).await;
+        let middle = Point::new(500.0, 400.0);
+        let _ = bench.move_to(middle);
+        let _ = bench.send(Event::Mouse(Mouse::ButtonPressed(Button::Left)));
+        assert!(bench.move_to(Point::new(540.0, 400.0)).is_empty());
+        assert!(bench.send(Event::Mouse(Mouse::ButtonReleased(Button::Left))).is_empty());
+        let _ = bench.move_to(middle);
+        let _ = bench.send(Event::Mouse(Mouse::ButtonPressed(Button::Left)));
+        assert!(closes(&bench.send(Event::Mouse(Mouse::ButtonReleased(Button::Left)))));
+    }
+
+    #[tokio::test]
     async fn lightbox_steps_past_an_image_posted_twice() {
         // The same sticker twice: one file, two events.
         let mut again = image("$again", 20);

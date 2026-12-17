@@ -486,6 +486,88 @@ mod scroll_tests {
 }
 
 #[cfg(test)]
+mod attachment_tests {
+    use super::{read_attachments, MAX_PENDING_UPLOADS};
+    use crate::message::Message;
+    use crate::panes::flow_tests::app;
+
+    fn file(name: &str) -> Message {
+        Message::FileSelected(name.into(), "image/png".into(), vec![0; 4])
+    }
+
+    fn names(app: &crate::state::FluxChat) -> Vec<&str> {
+        app.upload_pending.iter().map(|(n, _, _)| n.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn several_files_wait_in_the_composer_in_the_order_they_came() {
+        let mut app = app();
+        let _ = app.update(Message::SelectRoom("!a:x".into()));
+        let _ = app.update(Message::Batch(vec![file("a.png"), file("b.png"), file("c.png")]));
+        assert_eq!(names(&app), ["a.png", "b.png", "c.png"]);
+
+        let _ = app.update(Message::RemoveUpload(1));
+        assert_eq!(names(&app), ["a.png", "c.png"]);
+        let _ = app.update(Message::RemoveUpload(7)); // gone already: nothing
+        assert_eq!(names(&app), ["a.png", "c.png"]);
+
+        let _ = app.update(Message::CancelUpload);
+        assert!(app.upload_pending.is_empty());
+    }
+
+    #[test]
+    fn past_the_limit_a_file_is_turned_away_and_said_so() {
+        let mut app = app();
+        for i in 0..MAX_PENDING_UPLOADS {
+            let _ = app.update(file(&format!("{i}.png")));
+        }
+        let _ = app.update(file("one-too-many.png"));
+        assert_eq!(app.upload_pending.len(), MAX_PENDING_UPLOADS);
+        assert!(app.help_text.as_deref().is_some_and(|t| t.contains("one-too-many.png")));
+    }
+
+    #[test]
+    fn an_oversized_file_stays_out_and_the_rest_go_in() {
+        let mut app = app();
+        app.max_upload_size = Some(10);
+        let big = Message::FileSelected("big.mov".into(), "video/quicktime".into(), vec![0; 11]);
+        let _ = app.update(Message::Batch(vec![file("a.png"), big, file("b.png")]));
+        assert_eq!(names(&app), ["a.png", "b.png"]);
+        assert!(app.help_text.as_deref().is_some_and(|t| t.contains("big.mov")));
+    }
+
+    #[tokio::test]
+    async fn sending_takes_every_file_and_the_caption_out_of_the_composer() {
+        let mut app = app();
+        let _ = app.update(Message::SelectRoom("!a:x".into()));
+        let _ = app.update(Message::Batch(vec![file("a.png"), file("b.png")]));
+        app.input_text = "look at these".into();
+        let _ = app.update(Message::SendMessage);
+        assert!(app.upload_pending.is_empty());
+        assert!(app.input_text.is_empty());
+    }
+
+    #[tokio::test]
+    async fn copied_files_are_read_in_order_and_an_unreadable_one_is_reported() {
+        let dir = std::env::temp_dir().join(format!("fluxchat-attach-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("b-first.txt"), dir.join("a-second.png"));
+        std::fs::write(&a, b"one").unwrap();
+        std::fs::write(&b, b"two").unwrap();
+        let read = read_attachments(vec![a, dir.join("missing.pdf"), b]).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        match read.as_slice() {
+            [Message::FileSelected(n1, m1, d1), Message::ShowError(e), Message::FileSelected(n2, m2, _)] => {
+                assert_eq!((n1.as_str(), m1.as_str(), d1.as_slice()), ("b-first.txt", "text/plain", &b"one"[..]));
+                assert!(e.contains("missing.pdf"));
+                assert_eq!((n2.as_str(), m2.as_str()), ("a-second.png", "image/png"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
 mod paste_tests {
     use super::strip_pasted_paths;
     use std::path::PathBuf;

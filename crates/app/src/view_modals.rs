@@ -10,6 +10,10 @@ use crate::theme;
 use crate::view::{thin_scrollbar, MONO};
 use crate::ui::{self, Tone};
 
+/// Width of the lightbox's zoom readout ("Fit", "2.8\u{d7}"), so the buttons
+/// beside it don't move as it changes.
+const ZOOM_LABEL_WIDTH: f32 = 36.0;
+
 impl FluxChat {
     /// Render the active modal content.
     pub(crate) fn view_modal_content(&self) -> Element<Message> {
@@ -1194,7 +1198,7 @@ impl FluxChat {
         col.push(ui::footer(actions)).width(440).into()
     }
 
-    fn view_lightbox_modal(&self, url: &str, from_gallery: bool) -> Element<Message> {
+    pub(crate) fn view_lightbox_modal(&self, url: &str, from_gallery: bool) -> Element<'_, Message> {
         // The message the image belongs to (for its name, sender and time).
         let msg = self.selected_room_id.as_ref()
             .and_then(|rid| self.messages_by_room.get(rid))
@@ -1214,20 +1218,31 @@ impl FluxChat {
 
         // GIFs animate here whatever the autoplay preference: opening one
         // is asking to see it.
-        let image_el: Element<Message> = if let Some(frames) = self.gif_frames_cache.get(url) {
-            iced_gif::gif(frames.as_ref())
+        // (Shrink lengths: `Zoomable` sizes the picture itself.)
+        let picture: Option<Element<Message>> = if let Some(frames) = self.gif_frames_cache.get(url) {
+            Some(iced_gif::gif(frames.as_ref())
                 .content_fit(iced::ContentFit::Contain)
-                .width(Fill)
-                .height(Fill)
-                .into()
-        } else if let Some(handle) = self.image_cache.get(url) {
-            iced::widget::image(handle.clone())
-                .content_fit(iced::ContentFit::Contain)
-                .width(Fill)
-                .height(Fill)
-                .into()
+                .width(Length::Shrink)
+                .height(Length::Shrink)
+                .into())
         } else {
-            ui::empty_state(crate::icons::SVG_IMAGE, "Loading image\u{2026}", None)
+            self.image_cache.get(url).map(|handle| {
+                iced::widget::image(handle.clone())
+                    .content_fit(iced::ContentFit::Contain)
+                    .width(Length::Shrink)
+                    .height(Length::Shrink)
+                    .into()
+            })
+        };
+        let zoom = self.lightbox_zoom_of(url);
+        let loaded = picture.is_some();
+        // Scroll zooms about the cursor, a drag moves a zoomed image, and a
+        // click steps back: zoomed to fitted, fitted to closed.
+        let image_el: Element<Message> = match picture {
+            Some(picture) => crate::zoomable::Zoomable::new(picture, zoom, Message::LightboxZoom)
+                .on_click(Message::CloseModal)
+                .into(),
+            None => ui::empty_state(crate::icons::SVG_IMAGE, "Loading image\u{2026}", None),
         };
 
         let mut header = row![
@@ -1247,18 +1262,37 @@ impl FluxChat {
                 header = header.push(control);
             }
         }
+        if loaded {
+            header = header
+                .push(ui::icon_only(crate::icons::SVG_ZOOM_OUT, "Zoom out (-)", Tone::Secondary,
+                    (!zoom.is_fit()).then_some(Message::LightboxZoomStep(-1))))
+                .push(ui::with_tooltip(
+                    button(
+                        text(zoom.label()).font(MONO).size(12).color(theme::colors().text_normal)
+                            .width(Length::Fixed(ZOOM_LABEL_WIDTH))
+                            .align_x(iced::Alignment::Center),
+                    )
+                    .on_press_maybe((!zoom.is_fit()).then_some(Message::LightboxZoomStep(0)))
+                    .padding([7, 4])
+                    .style(ui::button_style(Tone::Ghost)),
+                    "Fit to the window (0)",
+                ))
+                .push(ui::icon_only(crate::icons::SVG_ZOOM_IN, "Zoom in (+)", Tone::Secondary,
+                    zoom.can_zoom_in().then_some(Message::LightboxZoomStep(1))));
+        }
         let header = header
             .push(ui::icon_btn(crate::icons::SVG_COPY, "Copy", Tone::Secondary, Some(Message::CopyImage(url.to_string()))))
             .push(ui::icon_btn(crate::icons::SVG_FILE, "Save", Tone::Secondary, Some(Message::SaveImage(url.to_string()))))
             .push(ui::close_button());
-        let hint = if from_gallery {
-            "\u{2190} \u{2192} to browse  \u{00b7}  click the image or press Esc to go back"
-        } else {
-            "Click the image or press Esc to close"
+        let hint = match (zoom.is_fit(), from_gallery) {
+            (false, _) => "Drag to move  \u{00b7}  scroll to zoom  \u{00b7}  click the image to fit it",
+            (true, true) => "\u{2190} \u{2192} to browse  \u{00b7}  scroll to zoom  \u{00b7}  click the image or press Esc to go back",
+            (true, false) => "Scroll to zoom  \u{00b7}  click the image or press Esc to close",
         };
 
-        // Clicking the enlarged image closes it again (as do the backdrop,
-        // Escape and the close button).
+        // Clicking the fitted image closes it again (as do the backdrop,
+        // Escape and the close button); around the image, the stage's own
+        // edge does too.
         let stage = iced::widget::mouse_area(
             container(image_el)
                 .width(Fill)
