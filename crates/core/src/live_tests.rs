@@ -1,7 +1,7 @@
 //! A run against a real homeserver, for SDK upgrades: unit tests can't say
 //! whether sliding sync, the encrypted store, timelines and threads still
 //! work together. Ignored unless asked for, and it needs a throwaway server
-//! that allows registration (android/testing/README.md starts one):
+//! that allows registration (testing/README.md starts one):
 //!
 //! ```bash
 //! FLUXCHAT_TEST_HOMESERVER=http://localhost:8008 \

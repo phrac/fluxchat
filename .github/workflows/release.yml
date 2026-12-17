@@ -1,8 +1,6 @@
 name: Release
 # One tag vX.Y.Z → every desktop client's artifact on one GitHub Release.
-# Android is NOT built here: the release keystore lives off GitHub (on
-# reflux), so the signed APK is still cut locally and uploaded to the same
-# release with `gh release upload` (see CLAUDE.md "Cutting a release").
+# Android is its own repository now (phrac/fluxchat-android).
 # Windows is not built: see the PR that introduced this file for why.
 on:
   push:
